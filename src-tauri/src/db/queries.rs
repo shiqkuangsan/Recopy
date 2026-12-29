@@ -543,11 +543,18 @@ pub async fn move_inline_thumbnails(pool: &SqlitePool) -> Result<usize, sqlx::Er
 const COMPACT_MIN_FREE_BYTES: i64 = 32 * 1024 * 1024;
 /// ...making up at least one page in this many.
 const COMPACT_MIN_FREE_RATIO: i64 = 4;
+/// Moving this many thumbnails (~10 MB) also leaves the rows scattered. The moved blobs
+/// reuse the pages they free, so the free-space test alone would miss it.
+const COMPACT_MIN_MOVED: usize = 200;
 
-/// Defragment the database once deletions (or moved thumbnails) have left it mostly
-/// holes: scattered rows turn every cold read into random I/O. Readers keep working;
-/// writers wait on `busy_timeout`. Returns the bytes released, if it ran.
-pub async fn compact_if_fragmented(pool: &SqlitePool) -> Result<Option<i64>, sqlx::Error> {
+/// Defragment the database once deletions have left it mostly holes, or `moved`
+/// thumbnails have spread its rows out: scattered rows turn every cold read into random
+/// I/O. Readers keep working; writers wait on `busy_timeout`. Returns the bytes
+/// released, if it ran.
+pub async fn compact_if_fragmented(
+    pool: &SqlitePool,
+    moved: usize,
+) -> Result<Option<i64>, sqlx::Error> {
     let (page_size, pages, free): (i64, i64, i64) = sqlx::query_as(
         "SELECT (SELECT page_size FROM pragma_page_size),
                 (SELECT page_count FROM pragma_page_count),
@@ -555,7 +562,9 @@ pub async fn compact_if_fragmented(pool: &SqlitePool) -> Result<Option<i64>, sql
     )
     .fetch_one(pool)
     .await?;
-    if free * page_size < COMPACT_MIN_FREE_BYTES || free * COMPACT_MIN_FREE_RATIO < pages {
+    let mostly_holes =
+        free * page_size >= COMPACT_MIN_FREE_BYTES && free * COMPACT_MIN_FREE_RATIO >= pages;
+    if !mostly_holes && moved < COMPACT_MIN_MOVED {
         return Ok(None);
     }
 

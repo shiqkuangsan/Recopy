@@ -63,9 +63,10 @@ export function toThumbnailBytes(data: ThumbnailBody | undefined): Uint8Array<Ar
  * Returns an object URL or null while loading.
  *
  * When the first fetch returns null (thumbnail not yet generated, e.g. async
- * file-thumbnail), retries up to 3 times with 500ms intervals.
+ * file-thumbnail), retries up to 3 times with 500ms intervals. A new `revision`
+ * (the item object, replaced whenever the backend reports a change) starts over.
  */
-export function useThumbnail(id: string | null): string | null {
+export function useThumbnail(id: string | null, revision?: unknown): string | null {
   // Pure read — no LRU promotion during render (React 19 may speculatively render)
   const [loaded, setLoaded] = useState<{ id: string; url: string } | null>(null);
   const url = id ? (thumbnailCache.get(id) ?? (loaded?.id === id ? loaded.url : null)) : null;
@@ -113,7 +114,7 @@ export function useThumbnail(id: string | null): string | null {
       cancelled = true;
       clearTimeout(retryTimer);
     };
-  }, [id]);
+  }, [id, revision]);
 
   return url;
 }

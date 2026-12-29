@@ -2,35 +2,16 @@
 
 SQLite 数据库 (`recopy.db`)，通过 SQLx 管理，使用 WAL 日志模式。
 
-- 连接池：最大 5 个连接
+- 连接池：最大 5 个连接，空闲不关闭；`synchronous = NORMAL`（断电可能丢最后几次提交，不会损坏文件）
 - 迁移文件：`src-tauri/migrations/`
 - Rust 模块：`src-tauri/src/db/`（`mod.rs` 连接池初始化，`models.rs` 类型定义，`queries.rs` SQL 查询）
 
-## ER 关系图
+## 表关系
 
 ```
-┌──────────────────────┐       ┌──────────────────┐       ┌──────────────┐
-│   clipboard_items    │       │   item_groups     │       │    groups    │
-│──────────────────────│       │──────────────────│       │──────────────│
-│ id (PK)              │◄──FK──│ item_id (PK,FK)  │──FK──►│ id (PK)      │
-│ content_type         │       │ group_id (PK,FK)  │       │ name         │
-│ plain_text           │       └──────────────────┘       │ sort_order   │
-│ rich_content         │                                   │ created_at   │
-│ thumbnail            │       ┌──────────────────┐       └──────────────┘
-│ image_path           │       │  clipboard_fts   │
-│ file_path            │       │──────────────────│
-│ file_name            │◄─sync─│ item_id          │
-│ source_app           │       │ plain_text       │
-│ source_app_name      │       │ file_name        │
-│ content_size         │       │ source_app_name  │
-│ content_hash         │       └──────────────────┘
-│ is_favorited         │
-│ created_at           │       ┌──────────────────┐
-│ updated_at           │       │    settings      │
-└──────────────────────┘       │──────────────────│
-                               │ key (PK)         │
-                               │ value            │
-                               └──────────────────┘
+clipboard_items (id) ◄── item_thumbnails (item_id PK, FK)   一对一，缩略图
+clipboard_items (id) ◄── item_groups (item_id, group_id) ──► groups (id)
+settings (key)                                              独立键值表
 ```
 
 ---
@@ -44,10 +25,10 @@ SQLite 数据库 (`recopy.db`)，通过 SQLx 管理，使用 WAL 日志模式。
 | 字段 | 类型 | 约束 | 说明 |
 |------|------|------|------|
 | `id` | TEXT | PK, NOT NULL | UUID v4 主键 |
-| `content_type` | TEXT | NOT NULL, CHECK | 内容类型：`plain_text` \| `rich_text` \| `image` \| `file` |
+| `content_type` | TEXT | NOT NULL, CHECK | 内容类型：`plain_text` \| `rich_text` \| `image` \| `file` \| `link` |
 | `plain_text` | TEXT | NOT NULL, DEFAULT `''` | 文本内容（图片类型时为空） |
 | `rich_content` | BLOB | 可空 | 富文本 RTF/HTML 二进制数据 |
-| `thumbnail` | BLOB | 可空 | 400px 缩略图 PNG |
+| `thumbnail` | BLOB | 可空 | 旧位置，现恒为空；只为兼容旧版本保留，缩略图见 `item_thumbnails` |
 | `image_path` | TEXT | 可空 | 原图文件路径（`app_data/images/YYYY-MM/{uuid}.png`） |
 | `file_path` | TEXT | 可空 | 源文件路径（file 类型使用） |
 | `file_name` | TEXT | NOT NULL, DEFAULT `''` | 显示用文件名 |
@@ -58,6 +39,7 @@ SQLite 数据库 (`recopy.db`)，通过 SQLx 管理，使用 WAL 日志模式。
 | `is_favorited` | BOOLEAN | NOT NULL, DEFAULT `0` | 是否收藏 |
 | `created_at` | TEXT | NOT NULL, DEFAULT `datetime('now')` | 创建时间（ISO 8601） |
 | `updated_at` | TEXT | NOT NULL, DEFAULT `datetime('now')` | 更新时间（去重时会刷新） |
+| `note_title` | TEXT | NOT NULL, DEFAULT `''` | 用户备注标题，参与搜索 |
 
 **索引：**
 
@@ -68,26 +50,24 @@ SQLite 数据库 (`recopy.db`)，通过 SQLx 管理，使用 WAL 日志模式。
 | `idx_clipboard_items_content_hash` | `content_hash` | 快速去重查找 |
 | `idx_clipboard_items_is_favorited` | `is_favorited` | 收藏列表查询 |
 
+列表排序、保留策略和去重用的复合索引见 `004`、`007`、`008` 迁移文件。
+
 **去重机制：** 新内容进入时先计算 SHA-256 哈希，通过 `find_and_bump_by_hash` 查找是否已存在。若存在，只刷新 `updated_at` 到当前时间，不重复插入。
 
 ---
 
-### clipboard_fts
+### item_thumbnails
 
-FTS5 全文搜索虚拟表，使用 trigram 分词器（支持中日韩字符）。
+缩略图单独存放，列表和搜索因此不必读过每行约 50 KB 的图片数据。
 
-| 字段 | 类型 | 是否索引 | 说明 |
-|------|------|----------|------|
-| `item_id` | TEXT | UNINDEXED | 关联 `clipboard_items.id`（不参与搜索） |
-| `plain_text` | TEXT | 是 | 可搜索的文本内容 |
-| `file_name` | TEXT | 是 | 可搜索的文件名 |
-| `source_app_name` | TEXT | 是 | 可搜索的来源应用名 |
+| 字段 | 类型 | 约束 | 说明 |
+|------|------|------|------|
+| `item_id` | TEXT | PK, FK → `clipboard_items.id`, ON DELETE CASCADE | 条目引用 |
+| `data` | BLOB | NOT NULL | 400px 缩略图 PNG |
 
-**说明：**
-- 独立 FTS 表（非 external content 模式）——数据冗余存储，保证可靠性
-- 数据同步由 Rust 代码管理：对 `clipboard_items` 的增删操作必须同步更新本表
-- trigram 分词器要求最少 3 个字符；更短的查询会降级为 `LIKE` 模糊搜索
-- 所有增删操作都与主表包裹在同一个事务中
+**旧数据搬迁：** 迁移 `009` 只建表。应用启动后，`move_inline_thumbnails` 在后台每批 100 行搬走旧列里的缩略图，中断后下次启动继续。读取时先查本表，再查旧列。
+
+**整理文件：** 随后 `compact_if_fragmented` 在本次搬走 200 张以上，或空闲页达到 32 MB 且占 25% 以上时，执行一次 `VACUUM`。其间读取不受影响，写入会等待。
 
 ---
 
@@ -150,10 +130,10 @@ FTS5 全文搜索虚拟表，使用 trigram 分词器（支持中日韩字符）
 
 | 函数 | 涉及表 | 用途 |
 |------|--------|------|
-| `insert_item` | `clipboard_items` + `clipboard_fts` | 插入记录 + 同步搜索索引 |
-| `delete_item` | `clipboard_fts` + `clipboard_items` | 删除记录 + 清理搜索索引 |
-| `clear_history` | `clipboard_fts` + `item_groups` + `clipboard_items` | 批量删除非收藏记录 |
-| `cleanup_by_retention` | `clipboard_fts` + `item_groups` + `clipboard_items` | 按保留策略清理过期记录 |
+| `insert_item` | `clipboard_items` + `item_thumbnails` | 插入记录 + 缩略图 |
+| `move_inline_thumbnails` | `clipboard_items` + `item_thumbnails` | 分批搬迁旧缩略图 |
+| `clear_history` | `item_groups` + `clipboard_items` | 批量删除非收藏记录 |
+| `cleanup_by_retention` | `item_groups` + `clipboard_items` | 按保留策略清理过期记录 |
 
 **模式：** `pool.begin()` → `.execute(&mut *tx)` → `tx.commit()`。中途任何步骤失败，`tx` 被 drop 时自动回滚。
 
@@ -165,7 +145,7 @@ FTS5 全文搜索虚拟表，使用 trigram 分词器（支持中日韩字符）
 |--------------------------|-------------|------|
 | `String` | TEXT | UUID、时间戳、枚举值 |
 | `Option<String>` | TEXT（可空） | `image_path`、`file_path`、`file_name` |
-| `Option<Vec<u8>>` | BLOB（可空） | `rich_content`、`thumbnail` |
+| `Option<Vec<u8>>` | BLOB（可空） | `rich_content`、`item_thumbnails.data` |
 | `i64` | INTEGER | `content_size` |
 | `bool` | BOOLEAN (INTEGER 0/1) | `is_favorited` |
 | `ContentType` enum | TEXT | 通过 `as_str()` / `from_str()` 序列化 |
@@ -177,3 +157,11 @@ FTS5 全文搜索虚拟表，使用 trigram 分词器（支持中日韩字符）
 | 文件 | 说明 |
 |------|------|
 | `001_init.sql` | 初始 schema：全部表、索引、FTS5 虚拟表、默认设置 |
+| `002_add_link_type.sql` | `content_type` 增加 `link` |
+| `003_theme_default_to_system.sql` | 默认主题改为跟随系统 |
+| `004_performance_indexes.sql` | 列表排序复合索引 |
+| `005_add_note_title.sql` | 增加 `note_title` |
+| `006_remove_unused_fts.sql` | 移除不再使用的 `clipboard_fts` |
+| `007_image_path_index.sql` | 图片路径索引 |
+| `008_retention_and_dedup_indexes.sql` | 保留策略与去重索引 |
+| `009_item_thumbnails.sql` | 新建 `item_thumbnails` |

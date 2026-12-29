@@ -301,14 +301,16 @@ export const useClipboardStore = create<ClipboardState>((set, get) => {
         );
         if (index !== -1) {
           items = [...rest.slice(0, index), item, ...rest.slice(index)];
-        } else if (!hasMore) {
+        } else if (!hasMore || rest.length < state.items.length) {
+          // Nothing left to load, or it already was the last loaded row.
           items = [...rest, item];
         }
         // else: it belongs to a page that is not loaded yet.
       }
       // A long session must not grow the list with every copy.
+      // A page on its way continues from the current last row, so that one has to stay.
       const limit = Math.max(DEFAULT_PAGE_SIZE, state.items.length);
-      if (items.length > limit) {
+      if (items.length > limit && !state.isFetchingMore) {
         items = items.slice(0, limit);
         hasMore = true;
       }
@@ -422,9 +424,12 @@ export const useClipboardStore = create<ClipboardState>((set, get) => {
     updateNoteTitle: async (id, title) => {
       const noteTitle = await invoke<string>("set_note_title", { id, title });
       // Invalidate reads started before the mutation so old metadata cannot reappear.
+      const droppedRequest = inFlightFirstPage !== null;
       nextRequestToken();
       inFlightFirstPage = null;
       set((state) => ({
+        isFetchingMore: false,
+        dirty: state.dirty || droppedRequest,
         items: state.items.map((item) =>
           item.id === id ? { ...item, note_title: noteTitle } : item,
         ),

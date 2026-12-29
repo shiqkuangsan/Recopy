@@ -798,6 +798,51 @@ describe("useClipboardStore", () => {
       expect(ids()).toEqual(["d", "c", "a"]);
     });
 
+    const fullPage = (prefix: string) =>
+      Array.from({ length: 500 }, (_, i) =>
+        mockItem({ id: `${prefix}${String(999 - i)}`, updated_at: at("10:00:00") }),
+      );
+
+    it("loses no row when a clip arrives while the next page is loading", async () => {
+      await load(fullPage("m"));
+      const page = deferred<ClipboardItem[]>();
+      mockedInvoke.mockReturnValueOnce(page.promise);
+      const more = useClipboardStore.getState().fetchMore();
+      mockedInvoke.mockResolvedValueOnce(mockItem({ id: "new", updated_at: at("11:00:00") }));
+      await useClipboardStore.getState().applyChange("new");
+      page.resolve([mockItem({ id: "older", updated_at: at("09:00:00") })]);
+      await more;
+      expect(ids()).toHaveLength(502);
+      expect(ids()).toContain("m500");
+    });
+
+    it("keeps paging after a note is saved while the next page is loading", async () => {
+      await load(fullPage("m"));
+      const page = deferred<ClipboardItem[]>();
+      mockedInvoke.mockReturnValueOnce(page.promise);
+      const more = useClipboardStore.getState().fetchMore();
+      mockedInvoke
+        .mockResolvedValueOnce("note")
+        .mockResolvedValueOnce(
+          mockItem({ id: "m999", updated_at: at("10:00:00"), note_title: "note" }),
+        );
+      await useClipboardStore.getState().updateNoteTitle("m999", "note");
+      page.resolve([]);
+      await more;
+      expect(useClipboardStore.getState().isFetchingMore).toBe(false);
+      expect(useClipboardStore.getState().hasMore).toBe(true);
+    });
+
+    it("keeps the last loaded row when it changes while more pages exist", async () => {
+      await load(fullPage("m"));
+      mockedInvoke.mockResolvedValueOnce(
+        mockItem({ id: "m500", updated_at: at("10:00:00"), is_favorited: true }),
+      );
+      await useClipboardStore.getState().applyChange("m500");
+      expect(ids()).toHaveLength(500);
+      expect(ids().at(-1)).toBe("m500");
+    });
+
     it("removes a deleted item and leaves out other types", async () => {
       useClipboardStore.setState({ filterType: "image" });
       await load([mockItem({ id: "img", content_type: "image" })]);

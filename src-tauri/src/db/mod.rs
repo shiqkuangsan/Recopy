@@ -242,20 +242,32 @@ mod tests {
         for i in 0..40 {
             insert_inline_thumbnail(&pool, &format!("item-{i:02}"), 1024 * 1024).await;
         }
-        assert_eq!(queries::compact_if_fragmented(&pool).await.unwrap(), None);
+        assert_eq!(
+            queries::compact_if_fragmented(&pool, 0).await.unwrap(),
+            None
+        );
 
         sqlx::query("DELETE FROM clipboard_items WHERE id >= 'item-04'")
             .execute(&pool)
             .await
             .unwrap();
-        let released = queries::compact_if_fragmented(&pool).await.unwrap();
+        let released = queries::compact_if_fragmented(&pool, 0).await.unwrap();
         assert!(released.is_some_and(|bytes| bytes > 32 * 1024 * 1024));
 
         let free = "SELECT freelist_count FROM pragma_freelist_count";
         assert_eq!(count(&pool, free).await, 0);
         let bytes = "SELECT sum(length(thumbnail)) FROM clipboard_items";
         assert_eq!(count(&pool, bytes).await, 4 * 1024 * 1024);
-        assert_eq!(queries::compact_if_fragmented(&pool).await.unwrap(), None);
+        assert_eq!(
+            queries::compact_if_fragmented(&pool, 0).await.unwrap(),
+            None
+        );
+        assert!(
+            queries::compact_if_fragmented(&pool, 200)
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[tokio::test]

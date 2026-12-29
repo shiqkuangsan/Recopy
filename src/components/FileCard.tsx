@@ -36,7 +36,7 @@ export function FileCard({ item, selected, onClick }: FileCardProps) {
 
   // Only fetch thumbnail for image files
   const isImageFile = IMAGE_EXTS.has(ext);
-  const thumbnailUrl = useThumbnail(isImageFile ? item.id : null);
+  const thumbnailUrl = useThumbnail(isImageFile ? item.id : null, item);
 
   return (
     <div

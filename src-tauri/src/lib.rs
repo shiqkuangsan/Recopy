@@ -331,6 +331,7 @@ pub fn run() {
                     match db::queries::cleanup_by_retention(&pool.0, &policy, days, count).await {
                         Ok(deleted) if deleted > 0 => {
                             log::info!("Startup retention cleanup: removed {} items", deleted);
+                            let _ = app_handle_ret.emit("clipboard-changed", serde_json::json!({}));
                             for path in image_paths {
                                 let _ = tokio::fs::remove_file(&path).await;
                             }
@@ -1086,12 +1087,17 @@ async fn maintain_storage(app: &tauri::AppHandle) {
     let Some(pool) = app.try_state::<db::DbPool>() else {
         return;
     };
-    match db::queries::move_inline_thumbnails(&pool.0).await {
-        Ok(0) => {}
-        Ok(moved) => log::info!("Moved {} thumbnails out of the item table", moved),
-        Err(e) => log::warn!("Moving inline thumbnails failed: {}", e),
+    let moved = match db::queries::move_inline_thumbnails(&pool.0).await {
+        Ok(moved) => moved,
+        Err(e) => {
+            log::warn!("Moving inline thumbnails failed: {}", e);
+            0
+        }
+    };
+    if moved > 0 {
+        log::info!("Moved {} thumbnails out of the item table", moved);
     }
-    match db::queries::compact_if_fragmented(&pool.0).await {
+    match db::queries::compact_if_fragmented(&pool.0, moved).await {
         Ok(Some(bytes)) => log::info!("Compacted the database, released {}B", bytes),
         Ok(None) => {}
         Err(e) => log::warn!("Compacting the database failed: {}", e),

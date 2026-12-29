@@ -44,7 +44,7 @@ if mixed:
 p = work / 'src-tauri/src/lib.rs'
 s = p.read_text().replace('.plugin(tauri_plugin_clipboard_x::init())', '')
 s = s.replace('setup_global_shortcut(app.handle())?;', '// Isolated measurement: no global shortcut.')
-s = s.replace('start_clipboard_monitor(app_handle_ret);', '// Isolated measurement: no clipboard capture.')
+s = s.replace('start_clipboard_monitor(app_handle_ret.clone());', '// Isolated measurement: no clipboard capture.')
 s = s.replace('setup_tray(app)?;', '// Isolated measurement: no tray.')
 for command in ['paste_clipboard_item', 'paste_as_plain_text', 'copy_text_to_clipboard', 'register_shortcut', 'unregister_shortcut', 'set_setting', 'open_settings_window', 'open_url', 'set_tray_visible']:
     s = s.replace(f"            clip_cmd::{command},", "")
@@ -164,7 +164,7 @@ fn native_perf_record(app: tauri::AppHandle, payload: serde_json::Value) -> Resu
 '''
 # Fail closed if upstream changes prevent an isolation patch.
 assert 'setup_global_shortcut(app.handle())?;' not in s
-assert 'start_clipboard_monitor(app_handle_ret);' not in s
+assert s.count('start_clipboard_monitor(') == 1, 'only the definition may remain'
 assert '.plugin(tauri_plugin_clipboard_x::init())' not in s
 assert 'generate_handler![native_perf_show' in s
 p.write_text(s)
