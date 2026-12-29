@@ -1,7 +1,7 @@
 //! Files on the clipboard: which to keep, which to copy because their source is about to
 //! disappear, and where to find them again.
 
-use super::file_kind::{FileKind, classify};
+use super::file_kind::{FileKind, classify, classify_name};
 use crate::db::queries::FileLocation;
 use sha2::{Digest, Sha256};
 use std::io::{ErrorKind, Read};
@@ -101,6 +101,21 @@ pub struct CapturedFiles {
 }
 
 impl CapturedFiles {
+    /// Plain references, for files on a volume that does not answer: nothing is known about
+    /// them but their names.
+    pub fn unchecked(paths: Vec<String>) -> Self {
+        Self {
+            kind: match paths.as_slice() {
+                [path] => classify_name(&base_name(path)),
+                _ => FileKind::Multiple,
+            },
+            identity: paths.join("\0").into_bytes(),
+            paths,
+            size: 0,
+            snapshot_dir: None,
+        }
+    }
+
     pub fn file_name(&self) -> String {
         base_name(&self.paths[0])
     }

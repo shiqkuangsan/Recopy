@@ -2,7 +2,10 @@
 //! disk, so it runs on blocking workers and gives up instead of keeping the panel waiting.
 
 use crate::clipboard::file_kind::{FileKind, classify, is_special};
-use crate::clipboard::files::{ResolvedFile, SOURCE_MISSING, resolve, same_content, same_snapshot};
+use crate::clipboard::files::{
+    self, CapturedFiles, FileCapture, ResolvedFile, SOURCE_MISSING, resolve, same_content,
+    same_snapshot,
+};
 use crate::clipboard::preview::{self, FilePreview, PreviewMode, stored_kind};
 use crate::clipboard::resources;
 use crate::db::{
@@ -19,6 +22,10 @@ use tauri::{AppHandle, State};
 use tokio::sync::Semaphore;
 
 const DISK_TIMEOUT: Duration = Duration::from_secs(2);
+/// The user asked for the file, so a sleeping disk gets the time to spin up.
+const ACTION_TIMEOUT: Duration = Duration::from_secs(15);
+/// The clipboard is not read again before this ends, and may have changed twice by then.
+const CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Long enough for the system to open its first Office document.
 const PICTURE_TIMEOUT: Duration = Duration::from_secs(3);
 const PREVIEW_PICTURE_EDGE: u32 = 1600;
@@ -31,6 +38,8 @@ static PICTURE_SLOTS: Semaphore = Semaphore::const_new(2);
 static STATUS_SLOTS: Semaphore = Semaphore::const_new(8);
 static LOOKUP_SLOTS: Semaphore = Semaphore::const_new(8);
 static PREVIEW_SLOTS: Semaphore = Semaphore::const_new(4);
+static ACTION_SLOTS: Semaphore = Semaphore::const_new(4);
+static CAPTURE_SLOTS: Semaphore = Semaphore::const_new(4);
 
 /// Items whose files could not be drawn. Asking again on every scroll would be wasted
 /// work; a restart, opening the preview or copying the file again gives them another chance.
@@ -45,6 +54,14 @@ async fn on_disk<T: Send + 'static>(
     slots: &'static Semaphore,
     look: impl FnOnce() -> T + Send + 'static,
 ) -> Option<T> {
+    on_disk_within(DISK_TIMEOUT, slots, look).await
+}
+
+async fn on_disk_within<T: Send + 'static>(
+    limit: Duration,
+    slots: &'static Semaphore,
+    look: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
     let run = async {
         let permit = slots.acquire().await.ok()?;
         let look = move || {
@@ -53,7 +70,45 @@ async fn on_disk<T: Send + 'static>(
         };
         tokio::task::spawn_blocking(look).await.ok()
     };
-    tokio::time::timeout(DISK_TIMEOUT, run).await.ok().flatten()
+    tokio::time::timeout(limit, run).await.ok().flatten()
+}
+
+/// Look at the files of an item because the user wants to use them.
+pub async fn for_action<T: Send + 'static>(
+    look: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    on_disk_within(ACTION_TIMEOUT, &ACTION_SLOTS, look)
+        .await
+        .ok_or_else(|| "The volume does not answer".into())
+}
+
+/// Decide what to keep of copied files, without letting a dead volume hold up later copies.
+pub async fn capture_files(
+    paths: Vec<String>,
+    app_data: PathBuf,
+    max_bytes: u64,
+) -> Option<FileCapture> {
+    let copied = paths.clone();
+    capture_within(CAPTURE_TIMEOUT, paths, move || {
+        crate::platform::with_autorelease_pool(|| files::capture(copied, &app_data, max_bytes))
+    })
+    .await
+}
+
+/// A copy that is finished too late belongs to nobody; the cleanup at the next start
+/// removes it.
+async fn capture_within(
+    limit: Duration,
+    paths: Vec<String>,
+    capture: impl FnOnce() -> Option<FileCapture> + Send + 'static,
+) -> Option<FileCapture> {
+    match on_disk_within(limit, &CAPTURE_SLOTS, capture).await {
+        Some(captured) => captured,
+        None => {
+            log::warn!("Copied files do not answer; keeping their paths only");
+            Some(FileCapture::Files(CapturedFiles::unchecked(paths)))
+        }
+    }
 }
 
 async fn location(pool: &SqlitePool, id: &str) -> Result<FileLocation, String> {
@@ -299,15 +354,18 @@ async fn with_file(
     action: fn(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
     let location = location(&db.0, id).await?;
-    tokio::task::spawn_blocking(move || {
+    let path = for_action(move || {
         let file = resolve(&location)
             .into_iter()
-            .find(|file| file.available.is_some())
-            .ok_or(SOURCE_MISSING)?;
-        action(&user_facing_path(&file))
+            .find(|file| file.available.is_some())?;
+        Some(user_facing_path(&file))
     })
-    .await
-    .map_err(|e| e.to_string())??;
+    .await?
+    .ok_or(SOURCE_MISSING)?;
+    // Apart from the lookup: a file must not open long after the user was told it cannot.
+    tokio::task::spawn_blocking(move || action(&path))
+        .await
+        .map_err(|e| e.to_string())??;
     crate::hide_main_window(app);
     Ok(())
 }
@@ -364,6 +422,41 @@ mod tests {
         std::fs::remove_file(&original).unwrap();
         assert_eq!(user_facing_path(&file), copy);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn files_that_do_not_answer_are_kept_as_references() {
+        let paths = vec!["/Volumes/asleep/report.pdf".to_string()];
+        let slow = || {
+            std::thread::sleep(Duration::from_millis(200));
+            None
+        };
+        let limit = Duration::from_millis(20);
+        let Some(FileCapture::Files(kept)) = capture_within(limit, paths.clone(), slow).await
+        else {
+            panic!("the copy was lost");
+        };
+        assert_eq!((kept.kind, kept.snapshot_dir), (FileKind::Pdf, None));
+        assert_eq!(
+            (kept.identity, kept.paths),
+            (paths[0].clone().into(), paths.clone())
+        );
+        // An answer in time counts, also when it is that there is nothing to keep.
+        let none = capture_within(Duration::from_secs(5), paths, || None).await;
+        assert!(none.is_none());
+    }
+
+    #[tokio::test]
+    async fn stuck_lookups_keep_their_slots() {
+        static SLOTS: Semaphore = Semaphore::const_new(1);
+        let limit = Duration::from_millis(20);
+        let (release, stuck) = std::sync::mpsc::channel::<()>();
+        let first = on_disk_within(limit, &SLOTS, move || stuck.recv().is_ok()).await;
+        assert_eq!(first, None);
+        assert_eq!(on_disk_within(limit, &SLOTS, || true).await, None);
+        release.send(()).unwrap();
+        let later = on_disk_within(Duration::from_secs(5), &SLOTS, || true).await;
+        assert_eq!(later, Some(true));
     }
 
     async fn file_item(pool: &SqlitePool, path: &Path, kind: FileKind) -> String {

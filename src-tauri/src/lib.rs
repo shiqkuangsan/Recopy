@@ -1262,49 +1262,60 @@ async fn extract_clipboard_content(app: &tauri::AppHandle) -> Option<CapturedCli
     // The plugin's pasteboard probes (`has_*`, `read_files`) call AppKit without an
     // autorelease pool. On a long-lived async worker those autoreleased objects never
     // drain, so read on a blocking thread inside an explicit pool.
-    let app = app.clone();
-    match tauri::async_runtime::spawn_blocking(move || {
-        platform::with_autorelease_pool(|| read_clipboard_content(&app, max_size_mb))
-    })
-    .await
-    {
-        // Checked before queueing, so an oversized clip never waits there in memory.
-        Ok(content) => content.filter(|captured| within_size_limit(captured, max_size_mb)),
+    let max_bytes = max_size_mb.saturating_mul(1024 * 1024);
+    let reader = app.clone();
+    let read = tauri::async_runtime::spawn_blocking(move || {
+        platform::with_autorelease_pool(|| {
+            // Try files first
+            let paths = clipboard::files::read_clipboard_paths();
+            let content = paths
+                .is_empty()
+                .then(|| read_clipboard_content(&reader, max_bytes))
+                .flatten();
+            (paths, content)
+        })
+    });
+    let content = match read.await {
+        Ok((paths, content)) if paths.is_empty() => content,
+        // Nothing worth keeping means nothing at all: next to its path, the clipboard only
+        // holds the file's name and icon.
+        Ok((paths, _)) => capture_files(app, paths, max_bytes as u64).await,
         Err(error) => {
             log::warn!("Clipboard read task failed: {}", error);
             None
         }
-    }
+    };
+    // Checked before queueing, so an oversized clip never waits there in memory.
+    content.filter(|captured| within_size_limit(captured, max_size_mb))
 }
 
-fn read_clipboard_content(app: &tauri::AppHandle, max_size_mb: usize) -> Option<CapturedClipboard> {
-    use tauri::async_runtime::block_on;
-
-    let max_bytes = max_size_mb.saturating_mul(1024 * 1024);
-
-    // Try files first
-    let paths = clipboard::files::read_clipboard_paths();
-    if !paths.is_empty() {
-        use clipboard::files::FileCapture;
-        let data_dir = app
-            .path()
-            .app_data_dir()
-            .map_err(|e| log::warn!("Failed to locate app data: {}", e))
-            .ok()?;
-        // Nothing worth keeping means nothing at all: next to its path, the clipboard only
-        // holds the file's name and icon.
-        return match clipboard::files::capture(paths, &data_dir, max_bytes as u64)? {
-            FileCapture::Image(bytes) => Some(CapturedClipboard::new(
-                ContentType::Image,
-                bytes,
-                String::new(),
-            )),
-            FileCapture::Files(files) => Some(CapturedClipboard {
+async fn capture_files(
+    app: &tauri::AppHandle,
+    paths: Vec<String>,
+    max_bytes: u64,
+) -> Option<CapturedClipboard> {
+    use clipboard::files::FileCapture;
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| log::warn!("Failed to locate app data: {}", e))
+        .ok()?;
+    Some(
+        match file_cmd::capture_files(paths, data_dir, max_bytes).await? {
+            FileCapture::Image(bytes) => {
+                CapturedClipboard::new(ContentType::Image, bytes, String::new())
+            }
+            FileCapture::Files(files) => CapturedClipboard {
                 files: Some(files.clone()),
                 ..CapturedClipboard::new(ContentType::File, files.identity, files.paths.join("\n"))
-            }),
-        };
-    }
+            },
+        },
+    )
+}
+
+/// Everything but files.
+fn read_clipboard_content(app: &tauri::AppHandle, max_bytes: usize) -> Option<CapturedClipboard> {
+    use tauri::async_runtime::block_on;
 
     // The plugin writes PNGs to disk. Own a per-capture directory and reclaim it
     // before dedup/storage, including oversize and producer/read failure paths.

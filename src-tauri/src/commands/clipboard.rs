@@ -347,15 +347,14 @@ async fn available_paths(db: &DbPool, id: &str) -> Result<Vec<String>, String> {
         .await
         .map_err(|e| e.to_string())?
         .ok_or("Item not found")?;
-    let paths: Vec<String> = tokio::task::spawn_blocking(move || {
+    let paths: Vec<String> = file_cmd::for_action(move || {
         resolve(&location)
             .into_iter()
             .filter_map(|file| file.available)
             .map(|path| path.to_string_lossy().to_string())
             .collect()
     })
-    .await
-    .map_err(|e| e.to_string())?;
+    .await?;
     if paths.is_empty() {
         return Err(SOURCE_MISSING.into());
     }
