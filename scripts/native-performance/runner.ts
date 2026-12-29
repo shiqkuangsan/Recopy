@@ -96,7 +96,11 @@ async function run() {
     for (const filter of ["image", "rich_text", "file", "all"] as const) {
       const start = performance.now();
       store().setFilterType(filter);
-      while (store().loading || store().items.length === 0) await frame();
+      // A type the seed does not contain settles on an empty list.
+      while (store().loading) {
+        if (performance.now() - start > 10_000) throw new Error(`Filter ${filter} did not settle`);
+        await frame();
+      }
       await paint();
       filters.push({ filter, ms: performance.now() - start });
     }

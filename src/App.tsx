@@ -80,13 +80,10 @@ function MainApp() {
   // while the panel is hidden, so the next open has nothing left to load.
   useEffect(() => {
     const unlisten = listen<{ id?: string }>("clipboard-changed", async (event) => {
+      const reload = () => (panelVisibleRef.current ? refreshOnChange() : markDirty());
       const id = event.payload?.id;
-      if (id && (await applyChange(id))) return;
-      if (panelVisibleRef.current) {
-        void refreshOnChange();
-      } else {
-        markDirty();
-      }
+      if (id) await applyChange(id, reload);
+      else await reload();
     });
     return () => {
       unlisten.then((fn) => fn());

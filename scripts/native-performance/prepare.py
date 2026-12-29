@@ -106,7 +106,7 @@ if mixed:
                             .bind(body.len() as i64).bind(format!("hash-{i}"))
                             .bind(if i % 100 == 0 { "中文备注" } else { "" }).bind(i % 900 == 0).bind(format!("-{}", i * 11)).execute(&mut *tx).await.unwrap();
                     }
-'''.replace('THUMB_PATH', json.dumps(str(work / 'native-thumb.png')))
+'''.replace('THUMB_PATH', json.dumps(str(work / 'native-thumb.png'), ensure_ascii=False))
     s = s[:start] + seed_mixed.lstrip('\n') + s[end:]
 s = s.replace('pub fn run() {', 'pub fn run() {\n    NATIVE_PERF_START.set(std::time::Instant::now()).unwrap();')
 s = s.replace('.invoke_handler(tauri::generate_handler![', '.invoke_handler(tauri::generate_handler![native_perf_show, native_perf_reopen, native_perf_insert, native_perf_record,')
