@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::str::FromStr;
 use std::sync::RwLock;
+use std::time::Duration;
 use tauri::{AppHandle, Manager};
 
 /// Migrations are additive, so a database already migrated by a newer build
@@ -36,10 +37,18 @@ pub async fn init(app: &AppHandle) -> Result<SqlitePool, sqlx::Error> {
 
     let options = SqliteConnectOptions::from_str(&db_url)?
         .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+        // Safe with WAL: a power cut can lose the last commits, never corrupt the file.
+        .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
+        // A capture must outwait compact_if_fragmented() instead of failing.
+        .busy_timeout(Duration::from_secs(30))
         .create_if_missing(true);
 
     let pool = SqlitePoolOptions::new()
         .max_connections(5)
+        // The defaults close every idle connection after 10 minutes, so the first
+        // panel open after a break paid for reopening the database.
+        .idle_timeout(None)
+        .max_lifetime(None)
         .connect_with(options)
         .await?;
 
@@ -139,6 +148,114 @@ mod tests {
                 String::new()
             )
         );
+    }
+
+    async fn insert_inline_thumbnail(pool: &SqlitePool, id: &str, bytes: usize) {
+        sqlx::query(
+            "INSERT INTO clipboard_items (id, content_type, content_hash, thumbnail)
+             VALUES (?, 'image', ?, zeroblob(?))",
+        )
+        .bind(id)
+        .bind(id)
+        .bind(bytes as i64)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn count(pool: &SqlitePool, sql: &'static str) -> i64 {
+        sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn inline_thumbnails_move_out_of_the_item_table_and_stay_readable() {
+        let pool = test_pool().await;
+        for i in 0..250 {
+            insert_inline_thumbnail(&pool, &format!("old-{i}"), 10 + i).await;
+        }
+        // Readable before the move, as after an upgrade that has not reached the row yet.
+        let before = queries::get_thumbnail(&pool, "old-7").await.unwrap();
+        assert_eq!(before.map(|t| t.len()), Some(17));
+
+        assert_eq!(queries::move_inline_thumbnails(&pool).await.unwrap(), 250);
+        assert_eq!(queries::move_inline_thumbnails(&pool).await.unwrap(), 0);
+
+        let inline = "SELECT count(*) FROM clipboard_items WHERE thumbnail IS NOT NULL";
+        assert_eq!(count(&pool, inline).await, 0);
+        for i in 0..250 {
+            let id = format!("old-{i}");
+            let thumbnail = queries::get_thumbnail(&pool, &id).await.unwrap();
+            assert_eq!(thumbnail.map(|t| t.len()), Some(10 + i), "{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn moving_thumbnails_keeps_a_newer_one_and_ignores_deleted_items() {
+        let pool = test_pool().await;
+        insert_inline_thumbnail(&pool, "both", 5).await;
+        queries::update_thumbnail(&pool, "both", b"newer")
+            .await
+            .unwrap();
+        queries::move_inline_thumbnails(&pool).await.unwrap();
+        let kept = queries::get_thumbnail(&pool, "both").await.unwrap();
+        assert_eq!(kept.as_deref(), Some(b"newer".as_slice()));
+
+        // An async file thumbnail can finish after its item was deleted.
+        queries::update_thumbnail(&pool, "gone", b"late")
+            .await
+            .unwrap();
+        assert_eq!(queries::get_thumbnail(&pool, "gone").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn every_delete_path_removes_the_thumbnail() {
+        let pool = test_pool().await;
+        let rows = "SELECT count(*) FROM item_thumbnails";
+        for path in ["delete", "clear", "days", "count"] {
+            insert_inline_thumbnail(&pool, "a", 5).await;
+            insert_inline_thumbnail(&pool, "b", 5).await;
+            queries::move_inline_thumbnails(&pool).await.unwrap();
+            assert_eq!(count(&pool, rows).await, 2);
+            sqlx::query("UPDATE clipboard_items SET created_at = '2000-01-01'")
+                .execute(&pool)
+                .await
+                .unwrap();
+            let left = match path {
+                "delete" => queries::delete_item(&pool, "a").await.map(|_| 1),
+                "clear" => queries::clear_history(&pool).await.map(|_| 0),
+                "days" => queries::cleanup_by_retention(&pool, "days", 30, 0)
+                    .await
+                    .map(|_| 0),
+                _ => queries::cleanup_by_retention(&pool, "count", 0, 1)
+                    .await
+                    .map(|_| 1),
+            }
+            .unwrap();
+            assert_eq!(count(&pool, rows).await, left, "{path}");
+            queries::clear_history(&pool).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn compaction_runs_only_on_a_fragmented_file_and_keeps_every_row() {
+        let pool = test_pool().await;
+        for i in 0..40 {
+            insert_inline_thumbnail(&pool, &format!("item-{i:02}"), 1024 * 1024).await;
+        }
+        assert_eq!(queries::compact_if_fragmented(&pool).await.unwrap(), None);
+
+        sqlx::query("DELETE FROM clipboard_items WHERE id >= 'item-04'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let released = queries::compact_if_fragmented(&pool).await.unwrap();
+        assert!(released.is_some_and(|bytes| bytes > 32 * 1024 * 1024));
+
+        let free = "SELECT freelist_count FROM pragma_freelist_count";
+        assert_eq!(count(&pool, free).await, 0);
+        let bytes = "SELECT sum(length(thumbnail)) FROM clipboard_items";
+        assert_eq!(count(&pool, bytes).await, 4 * 1024 * 1024);
+        assert_eq!(queries::compact_if_fragmented(&pool).await.unwrap(), None);
     }
 
     #[tokio::test]

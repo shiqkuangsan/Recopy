@@ -9,6 +9,9 @@ import { Input } from "./ui/input";
 import { Button } from "./ui/button";
 import { Popover, PopoverAnchor, PopoverContent } from "./ui/popover";
 
+/** Coalesces key bursts only; the query itself takes a few milliseconds. */
+const SEARCH_DEBOUNCE_MS = 40;
+
 export function SearchBar() {
   const { t } = useTranslation();
   const listId = useId();
@@ -62,7 +65,7 @@ export function SearchBar() {
       } else {
         void (viewMode === "pins" ? fetchFavorites() : fetchItems());
       }
-    }, 150);
+    }, SEARCH_DEBOUNCE_MS);
   };
 
   const handleChange = (value: string) => {

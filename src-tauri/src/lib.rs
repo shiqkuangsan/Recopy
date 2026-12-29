@@ -148,6 +148,7 @@ pub fn run() {
     builder
         .invoke_handler(tauri::generate_handler![
             clip_cmd::get_clipboard_items,
+            clip_cmd::get_clipboard_item,
             clip_cmd::search_clipboard_items,
             clip_cmd::get_thumbnail,
             clip_cmd::get_item_detail,
@@ -265,6 +266,10 @@ pub fn run() {
                 log::warn!("Failed to init preview panel: {}", e);
             }
 
+            // Apply theme materials now rather than during the first panel open.
+            let theme = cached_setting(app.handle(), "theme", "system");
+            clip_cmd::update_window_effects_for_theme(app.handle(), &theme);
+
             // Setup system tray
             setup_tray(app)?;
 
@@ -335,7 +340,10 @@ pub fn run() {
                     }
                 }
                 .await;
-                start_clipboard_monitor(app_handle_ret);
+                start_clipboard_monitor(app_handle_ret.clone());
+
+                // After the monitor: a large history must not delay capturing.
+                maintain_storage(&app_handle_ret).await;
             });
 
             Ok(())
@@ -614,6 +622,14 @@ pub fn show_main_window(app: &tauri::AppHandle) {
     commands::clipboard::update_window_effects_for_theme(app, &theme);
 
     platform::platform_show_window(app, &panel_position);
+    if let Some(pool) = app.try_state::<db::DbPool>() {
+        let pool = pool.0.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(e) = db::queries::prewarm_search(&pool).await {
+                log::warn!("Search prewarm failed: {}", e);
+            }
+        });
+    }
     let menu_bar_height = platform::platform_menu_bar_height();
     let _ = app.emit(
         "recopy-show",
@@ -1062,6 +1078,23 @@ fn setup_blur_hide(app: &tauri::AppHandle) {
                 }
             });
         });
+    }
+}
+
+/// Background upkeep of the database file; failures only cost speed, never data.
+async fn maintain_storage(app: &tauri::AppHandle) {
+    let Some(pool) = app.try_state::<db::DbPool>() else {
+        return;
+    };
+    match db::queries::move_inline_thumbnails(&pool.0).await {
+        Ok(0) => {}
+        Ok(moved) => log::info!("Moved {} thumbnails out of the item table", moved),
+        Err(e) => log::warn!("Moving inline thumbnails failed: {}", e),
+    }
+    match db::queries::compact_if_fragmented(&pool.0).await {
+        Ok(Some(bytes)) => log::info!("Compacted the database, released {}B", bytes),
+        Ok(None) => {}
+        Err(e) => log::warn!("Compacting the database failed: {}", e),
     }
 }
 

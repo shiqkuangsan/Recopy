@@ -82,6 +82,14 @@ pub fn generate_thumbnail(image_data: &[u8]) -> Result<Vec<u8>, String> {
     let img = image::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
 
     let thumb = if img.width() > THUMBNAIL_EDGE || img.height() > THUMBNAIL_EDGE {
+        // Lanczos over a full screenshot takes longer than decoding it. Averaging down to
+        // twice the target first leaves it a fraction of the pixels at the same quality.
+        let coarse = THUMBNAIL_EDGE * 2;
+        let img = if img.width() > coarse * 2 || img.height() > coarse * 2 {
+            img.thumbnail(coarse, coarse)
+        } else {
+            img
+        };
         img.resize(
             THUMBNAIL_EDGE,
             THUMBNAIL_EDGE,
@@ -194,6 +202,26 @@ mod tests {
             assert!(decoded.width() <= 400 && decoded.height() <= 400);
             assert!(decoded.width() > 0 && decoded.height() > 0);
         }
+    }
+
+    /// Opt-in: cargo test --release thumbnail_cost -- --ignored --nocapture
+    #[test]
+    #[ignore = "timing only"]
+    fn thumbnail_cost() {
+        let img = image::RgbaImage::from_fn(3456, 2234, |x, y| {
+            image::Rgba([(x / 7) as u8, (y / 5) as u8, ((x * y) >> 9) as u8, 255])
+        });
+        let mut bytes = Cursor::new(Vec::new());
+        img.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let mut ms: Vec<f64> = (0..7)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                generate_thumbnail(bytes.get_ref()).unwrap();
+                start.elapsed().as_secs_f64() * 1000.0
+            })
+            .collect();
+        ms.sort_by(f64::total_cmp);
+        println!("THUMBNAIL_COST 3456x2234 median {:.1}ms", ms[3]);
     }
 
     #[test]

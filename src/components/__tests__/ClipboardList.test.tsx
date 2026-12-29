@@ -37,6 +37,8 @@ vi.mock("@tanstack/react-virtual", () => ({
   },
 }));
 
+const cardRenders = vi.hoisted(() => [] as string[]);
+
 vi.mock("../ClipboardCard", () => ({
   ClipboardCard: ({
     item,
@@ -47,14 +49,17 @@ vi.mock("../ClipboardCard", () => ({
     selected: boolean;
     onClick: () => void;
   }) => (
-    <div data-testid={`card-${item.id}`} data-selected={selected} onClick={onClick}>
-      {item.content_type === "rich_text" && (
-        <div data-testid={`scrollable-${item.id}`} style={{ overflowY: "auto" }}>
-          scrollable content
-        </div>
-      )}
-      {item.plain_text}
-    </div>
+    cardRenders.push(item.id),
+    (
+      <div data-testid={`card-${item.id}`} data-selected={selected} onClick={onClick}>
+        {item.content_type === "rich_text" && (
+          <div data-testid={`scrollable-${item.id}`} style={{ overflowY: "auto" }}>
+            scrollable content
+          </div>
+        )}
+        {item.plain_text}
+      </div>
+    )
   ),
 }));
 
@@ -129,6 +134,24 @@ describe("ClipboardList", () => {
       hasMore: false,
       isFetchingMore: false,
     });
+  });
+
+  it("re-renders only the two cards a selection change touches", () => {
+    useSettingsStore.setState((state) => ({
+      settings: { ...state.settings, flat_mode_tb: "true" },
+    }));
+    useClipboardStore.setState({
+      items: ["a", "b", "c", "d"].map((id) => mockItem({ id })),
+    });
+    render(<ClipboardList />);
+    cardRenders.length = 0;
+    act(() => useClipboardStore.getState().setSelectedIndex(1));
+    expect([...cardRenders].sort()).toEqual(["a", "b"]);
+
+    // Relative times must be current again on the next open.
+    cardRenders.length = 0;
+    act(() => useClipboardStore.setState({ panelShowVersion: 1 }));
+    expect(cardRenders).toHaveLength(4);
   });
 
   it("attaches pagination after the initially empty list loads", () => {

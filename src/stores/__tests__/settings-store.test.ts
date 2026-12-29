@@ -195,6 +195,7 @@ describe("useSettingsStore", () => {
     });
 
     it("should apply language when updating language setting", async () => {
+      await i18n.changeLanguage("zh");
       const spy = vi.spyOn(i18n, "changeLanguage");
       mockedInvoke.mockResolvedValueOnce(undefined);
 
@@ -285,6 +286,7 @@ describe("useSettingsStore", () => {
 
   describe("applyLanguage", () => {
     it("should detect browser language for system setting", async () => {
+      await i18n.changeLanguage("fr");
       const spy = vi.spyOn(i18n, "changeLanguage");
       mockedInvoke.mockResolvedValueOnce({ language: "system" });
 
@@ -296,7 +298,16 @@ describe("useSettingsStore", () => {
       spy.mockRestore();
     });
 
+    it("does not re-render translations when the language is unchanged", async () => {
+      await i18n.changeLanguage("en");
+      const spy = vi.spyOn(i18n, "changeLanguage");
+      useSettingsStore.getState().syncSettingsFromEvent({ language: "en" });
+      expect(spy).not.toHaveBeenCalled();
+      spy.mockRestore();
+    });
+
     it("should use exact language code for non-system setting", async () => {
+      await i18n.changeLanguage("zh");
       const spy = vi.spyOn(i18n, "changeLanguage");
       mockedInvoke.mockResolvedValueOnce({ language: "en" });
 

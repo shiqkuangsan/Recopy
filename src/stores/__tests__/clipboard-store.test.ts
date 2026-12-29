@@ -759,4 +759,126 @@ describe("useClipboardStore", () => {
       expect(useClipboardStore.getState().items[0]?.id).toBe("new-top");
     });
   });
+
+  describe("applyChange", () => {
+    const at = (time: string) => `2026-02-23 ${time}`;
+    const ids = () => useClipboardStore.getState().items.map((item) => item.id);
+    const load = async (items: ClipboardItem[]) => {
+      mockedInvoke.mockResolvedValueOnce(items);
+      await useClipboardStore.getState().fetchItems();
+      mockedInvoke.mockClear();
+    };
+
+    it("merges a new item with a single-row read and keeps the selected item", async () => {
+      await load([
+        mockItem({ id: "b", updated_at: at("10:00:02") }),
+        mockItem({ id: "a", updated_at: at("10:00:01") }),
+      ]);
+      useClipboardStore.getState().setSelectedIndex(1);
+      mockedInvoke.mockResolvedValueOnce(mockItem({ id: "c", updated_at: at("10:00:03") }));
+
+      await expect(useClipboardStore.getState().applyChange("c")).resolves.toBe(true);
+
+      expect(mockedInvoke.mock.calls).toEqual([["get_clipboard_item", { id: "c" }]]);
+      expect(ids()).toEqual(["c", "b", "a"]);
+      expect(useClipboardStore.getState().selectedIndex).toBe(2);
+      expect(useClipboardStore.getState().dirty).toBe(false);
+    });
+
+    it("moves a bumped duplicate and breaks timestamp ties like the database", async () => {
+      await load([
+        mockItem({ id: "c", updated_at: at("10:00:03") }),
+        mockItem({ id: "a", updated_at: at("10:00:01") }),
+      ]);
+      mockedInvoke.mockResolvedValueOnce(mockItem({ id: "a", updated_at: at("10:00:03") }));
+      await useClipboardStore.getState().applyChange("a");
+      expect(ids()).toEqual(["c", "a"]);
+      mockedInvoke.mockResolvedValueOnce(mockItem({ id: "d", updated_at: at("10:00:03") }));
+      await useClipboardStore.getState().applyChange("d");
+      expect(ids()).toEqual(["d", "c", "a"]);
+    });
+
+    it("removes a deleted item and leaves out other types", async () => {
+      useClipboardStore.setState({ filterType: "image" });
+      await load([mockItem({ id: "img", content_type: "image" })]);
+      mockedInvoke.mockResolvedValueOnce(mockItem({ id: "text" }));
+      await useClipboardStore.getState().applyChange("text");
+      expect(ids()).toEqual(["img"]);
+      mockedInvoke.mockResolvedValueOnce(null);
+      await useClipboardStore.getState().applyChange("img");
+      expect(ids()).toEqual([]);
+    });
+
+    it("keeps the loaded page bounded and leaves unloaded pages alone", async () => {
+      const page = Array.from({ length: 500 }, (_, i) =>
+        mockItem({ id: `p${String(999 - i)}`, updated_at: at("10:00:01") }),
+      );
+      await load(page);
+      mockedInvoke.mockResolvedValueOnce(mockItem({ id: "new", updated_at: at("10:00:09") }));
+      await useClipboardStore.getState().applyChange("new");
+      expect(ids()).toHaveLength(500);
+      expect(ids()[0]).toBe("new");
+      expect(useClipboardStore.getState().hasMore).toBe(true);
+
+      mockedInvoke.mockResolvedValueOnce(mockItem({ id: "old", updated_at: at("09:00:00") }));
+      await expect(useClipboardStore.getState().applyChange("old")).resolves.toBe(true);
+      expect(ids()).not.toContain("old");
+    });
+
+    it.each([
+      ["a search is active", { searchQuery: "x" }],
+      ["favorites are shown", { viewMode: "pins" as const }],
+      ["the list is already stale", { dirty: true }],
+    ])("asks for a reload when %s", async (_, state) => {
+      await load([mockItem()]);
+      useClipboardStore.setState(state);
+      await expect(useClipboardStore.getState().applyChange("c")).resolves.toBe(false);
+      expect(mockedInvoke).not.toHaveBeenCalled();
+    });
+
+    it("asks for a reload when a scope switch overtakes the read", async () => {
+      await load([mockItem({ id: "a" })]);
+      const pending = deferred<ClipboardItem>();
+      mockedInvoke.mockReturnValueOnce(pending.promise).mockResolvedValueOnce([]);
+      const change = useClipboardStore.getState().applyChange("c");
+      await Promise.resolve();
+      useClipboardStore.getState().setFilterType("image");
+      pending.resolve(mockItem({ id: "c", updated_at: at("11:00:00") }));
+      await expect(change).resolves.toBe(false);
+      expect(ids()).not.toContain("c");
+    });
+
+    it("selects a clip still being merged when the panel opens on the latest item", async () => {
+      await load([mockItem({ id: "a" })]);
+      const pending = deferred<ClipboardItem>();
+      mockedInvoke.mockReturnValueOnce(pending.promise);
+      const change = useClipboardStore.getState().applyChange("c");
+      const show = useClipboardStore.getState().onPanelShow("latest");
+      pending.resolve(mockItem({ id: "c", updated_at: at("11:00:00") }));
+      await Promise.all([change, show]);
+      const { items, selectedIndex } = useClipboardStore.getState();
+      expect(items[selectedIndex].id).toBe("c");
+    });
+
+    it("stays usable after a failed read", async () => {
+      await load([mockItem({ id: "a" })]);
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      mockedInvoke.mockRejectedValueOnce(new Error("ipc"));
+      await expect(useClipboardStore.getState().applyChange("c")).resolves.toBe(false);
+      mockedInvoke.mockResolvedValueOnce(mockItem({ id: "c", updated_at: at("11:00:00") }));
+      await expect(useClipboardStore.getState().applyChange("c")).resolves.toBe(true);
+      expect(ids()).toEqual(["c", "a"]);
+      error.mockRestore();
+    });
+
+    it("does not reload on the next open after a plain deletion", async () => {
+      await load([mockItem({ id: "a" }), mockItem({ id: "b" })]);
+      mockedInvoke.mockResolvedValueOnce(undefined);
+      await useClipboardStore.getState().deleteItem("a");
+      mockedInvoke.mockClear();
+      await useClipboardStore.getState().onPanelShow();
+      expect(ids()).toEqual(["b"]);
+      expect(mockedInvoke).not.toHaveBeenCalled();
+    });
+  });
 });

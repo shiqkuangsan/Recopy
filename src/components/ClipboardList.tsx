@@ -1,4 +1,5 @@
 import {
+  memo,
   useMemo,
   useRef,
   useEffect,
@@ -23,6 +24,34 @@ interface DateGroup {
   items: { item: ClipboardItem; flatIndex: number }[];
 }
 
+interface CardSlotProps {
+  item: ClipboardItem;
+  flatIndex: number;
+  selected: boolean;
+  quickIndex?: number;
+  setSelectedIndex: (index: number) => void;
+  /** Not read: a new panel show re-renders the card so its relative time is current. */
+  showVersion: number;
+}
+
+/** Keeps scrolling and selection from re-rendering every visible card. */
+const CardSlot = memo(function CardSlot({
+  item,
+  flatIndex,
+  selected,
+  quickIndex,
+  setSelectedIndex,
+}: CardSlotProps) {
+  return (
+    <ClipboardCard
+      item={item}
+      selected={selected}
+      onClick={() => setSelectedIndex(flatIndex)}
+      quickIndex={quickIndex}
+    />
+  );
+});
+
 // --- GroupRow: horizontally virtualized row for T/B mode ---
 
 export interface GroupRowHandle {
@@ -34,6 +63,7 @@ interface GroupRowProps {
   selectedIndex: number;
   setSelectedIndex: (index: number) => void;
   quickIndexByFlatIndex: Map<number, number>;
+  showVersion: number;
   onRowWheel: (e: React.WheelEvent<HTMLDivElement>) => void;
   onScroll?: (e: React.UIEvent<HTMLDivElement>) => void;
 }
@@ -42,7 +72,8 @@ const CARD_WIDTH = 300;
 const CARD_GAP = 12;
 const CARD_HEIGHT = 260;
 const HORIZONTAL_ESTIMATE = CARD_WIDTH + CARD_GAP; // 312
-const HORIZONTAL_FETCH_THRESHOLD = 24;
+// Load the next page about a screen ahead, so fast scrolling does not hit the end.
+const HORIZONTAL_FETCH_THRESHOLD = HORIZONTAL_ESTIMATE * 12;
 // L/R mode: tall enough for a text card's five clamped lines below its header.
 const VERTICAL_CARD_HEIGHT = 220;
 const VERTICAL_ROW_HEIGHT = VERTICAL_CARD_HEIGHT + CARD_GAP; // 232
@@ -64,7 +95,15 @@ function hasVerticallyScrollableChild(target: EventTarget | null, boundary: HTML
 
 const GroupRow = forwardRef<GroupRowHandle, GroupRowProps>(
   (
-    { items, selectedIndex, setSelectedIndex, quickIndexByFlatIndex, onRowWheel, onScroll },
+    {
+      items,
+      selectedIndex,
+      setSelectedIndex,
+      quickIndexByFlatIndex,
+      showVersion,
+      onRowWheel,
+      onScroll,
+    },
     ref,
   ) => {
     const scrollRef = useRef<HTMLDivElement>(null);
@@ -111,11 +150,13 @@ const GroupRow = forwardRef<GroupRowHandle, GroupRowProps>(
                     transform: `translateX(${vi.start}px)`,
                   }}
                 >
-                  <ClipboardCard
+                  <CardSlot
                     item={item}
+                    flatIndex={flatIndex}
                     selected={flatIndex === selectedIndex}
-                    onClick={() => setSelectedIndex(flatIndex)}
+                    setSelectedIndex={setSelectedIndex}
                     quickIndex={quickIndexByFlatIndex.get(flatIndex)}
+                    showVersion={showVersion}
                   />
                 </div>
               );
@@ -372,11 +413,13 @@ export function ClipboardList() {
                 }}
               >
                 <div className="w-full pt-3" style={{ height: VERTICAL_ROW_HEIGHT }}>
-                  <ClipboardCard
+                  <CardSlot
                     item={item}
+                    flatIndex={virtualRow.index}
                     selected={virtualRow.index === selectedIndex}
-                    onClick={() => setSelectedIndex(virtualRow.index)}
+                    setSelectedIndex={setSelectedIndex}
                     quickIndex={quickIndexByFlatIndex.get(virtualRow.index)}
+                    showVersion={panelShowVersion}
                   />
                 </div>
               </div>
@@ -402,6 +445,7 @@ export function ClipboardList() {
           selectedIndex={selectedIndex}
           setSelectedIndex={setSelectedIndex}
           quickIndexByFlatIndex={quickIndexByFlatIndex}
+          showVersion={panelShowVersion}
           onRowWheel={onRowWheel}
           onScroll={onFlatRowScroll}
         />
@@ -458,6 +502,7 @@ export function ClipboardList() {
             selectedIndex={selectedIndex}
             setSelectedIndex={setSelectedIndex}
             quickIndexByFlatIndex={quickIndexByFlatIndex}
+            showVersion={panelShowVersion}
             onRowWheel={onRowWheel}
           />
         </div>

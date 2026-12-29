@@ -46,6 +46,7 @@ const CHECK_INTERVALS: Record<string, number> = {
 
 function MainApp() {
   const refreshOnChange = useClipboardStore((s) => s.refreshOnChange);
+  const applyChange = useClipboardStore((s) => s.applyChange);
   const markDirty = useClipboardStore((s) => s.markDirty);
   const onPanelShow = useClipboardStore((s) => s.onPanelShow);
   const loadSettings = useSettingsStore((s) => s.loadSettings);
@@ -74,9 +75,12 @@ function MainApp() {
     return () => clearInterval(timer);
   }, [settingsLoaded, checkForUpdate, updateCheckInterval]);
 
-  // Listen for clipboard change events from Rust backend
+  // Listen for clipboard change events from Rust backend. A single item is merged even
+  // while the panel is hidden, so the next open has nothing left to load.
   useEffect(() => {
-    const unlisten = listen("clipboard-changed", () => {
+    const unlisten = listen<{ id?: string }>("clipboard-changed", async (event) => {
+      const id = event.payload?.id;
+      if (id && (await applyChange(id))) return;
       if (panelVisibleRef.current) {
         void refreshOnChange();
       } else {
@@ -86,7 +90,7 @@ function MainApp() {
     return () => {
       unlisten.then((fn) => fn());
     };
-  }, [markDirty, refreshOnChange]);
+  }, [applyChange, markDirty, refreshOnChange]);
 
   // Dismiss context menus on blur (always needed regardless of close_on_blur setting).
   // Use window-scoped listener so other windows (settings) don't trigger this.

@@ -92,13 +92,11 @@ function applyVibrancy(vibrancy: string) {
 }
 
 function applyLanguage(language: string) {
-  if (language === "system") {
-    // Detect browser/system language
-    const browserLang = navigator.language.startsWith("zh") ? "zh" : "en";
-    i18n.changeLanguage(browserLang);
-  } else {
-    i18n.changeLanguage(language);
-  }
+  // "system": detect browser/system language
+  const target =
+    language === "system" ? (navigator.language.startsWith("zh") ? "zh" : "en") : language;
+  // Every translated component re-renders on a change event, and this runs on each open.
+  if (i18n.language !== target) i18n.changeLanguage(target);
 }
 
 export const useSettingsStore = create<SettingsState>((set) => ({
@@ -195,58 +193,18 @@ export const useSettingsStore = create<SettingsState>((set) => ({
   },
 
   syncSettingsFromEvent: (payload: ShowEventPayload) => {
-    const {
-      theme,
-      language,
-      update_check_interval,
-      panel_position,
-      flat_mode_tb,
-      panel_open_selection,
-      menu_bar_height,
-    } = payload;
-    if (theme) {
-      applyTheme(theme as Theme);
-      set((state) => ({
-        settings: { ...state.settings, theme: theme as Theme },
-      }));
-    }
-    if (language) {
-      applyLanguage(language);
-      set((state) => ({
-        settings: { ...state.settings, language },
-      }));
-    }
-    if (update_check_interval) {
-      set((state) => ({
-        settings: { ...state.settings, update_check_interval },
-      }));
-    }
-    if (panel_position) {
-      set((state) => ({
-        settings: { ...state.settings, panel_position },
-      }));
-    }
-    if (flat_mode_tb) {
-      set((state) => ({
-        settings: { ...state.settings, flat_mode_tb },
-      }));
-    }
-    if (panel_open_selection) {
-      set((state) => ({
-        settings: { ...state.settings, panel_open_selection },
-      }));
-    }
-    for (const key of ["clear_search_after_use", "search_history_enabled", "vibrancy"] as const) {
-      if (payload[key] !== undefined) {
-        set((state) => ({ settings: { ...state.settings, [key]: payload[key] } }));
-      }
-    }
-    if (payload.vibrancy !== undefined) {
-      applyVibrancy(payload.vibrancy);
-    }
-    if (menu_bar_height != null) {
-      set({ menuBarHeight: menu_bar_height });
-    }
+    const { menu_bar_height, ...rest } = payload;
+    const received = Object.fromEntries(
+      Object.entries(rest).filter(([, value]) => value !== undefined && value !== ""),
+    ) as Partial<Settings>;
+    // One update: this runs on every panel open, before its first frame.
+    set((state) => ({
+      settings: { ...state.settings, ...received },
+      menuBarHeight: menu_bar_height ?? state.menuBarHeight,
+    }));
+    if (received.theme) applyTheme(received.theme);
+    if (received.language) applyLanguage(received.language);
+    if (received.vibrancy !== undefined) applyVibrancy(received.vibrancy);
   },
 
   clearHistory: async () => {
