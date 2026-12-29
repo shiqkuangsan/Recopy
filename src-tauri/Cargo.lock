@@ -4084,6 +4084,7 @@ dependencies = [
  "encoding_rs",
  "flate2",
  "image",
+ "libc",
  "log",
  "objc2",
  "objc2-app-kit",

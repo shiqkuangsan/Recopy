@@ -255,6 +255,8 @@ fn snapshot(
 /// from the internet, which a copy of the bytes alone would lose. Returns its SHA-256.
 fn copy_bounded(from: &Path, to: &Path, budget: &mut u64) -> std::io::Result<Vec<u8>> {
     std::fs::copy(from, to)?;
+    #[cfg(target_os = "macos")]
+    unlock(to)?;
     let mut copy = std::fs::File::open(to)?;
     // The file may have grown since it was measured.
     *budget = budget
@@ -267,6 +269,17 @@ fn copy_bounded(from: &Path, to: &Path, budget: &mut u64) -> std::io::Result<Vec
             0 => return Ok(hasher.finalize().to_vec()),
             read => hasher.update(&buffer[..read]),
         }
+    }
+}
+
+/// A file locked in Finder yields a locked copy, which nobody could delete again.
+#[cfg(target_os = "macos")]
+fn unlock(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    match unsafe { libc::chflags(path.as_ptr(), 0) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
     }
 }
 
@@ -483,6 +496,23 @@ mod tests {
         assert_eq!(copy.metadata().unwrap().permissions().mode() & 0o777, 0o755);
         #[cfg(target_os = "macos")]
         assert!(xattr(&["-p", "com.apple.quarantine"], &copy).contains("Safari"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_copy_of_a_locked_file_can_be_removed() {
+        let dirs = Dirs::new();
+        let cached = dirs.file("Library/Caches/ime/locked.txt", b"x");
+        let lock = |flag| {
+            let status = std::process::Command::new("/usr/bin/chflags")
+                .args([flag, cached.as_str()])
+                .status();
+            assert!(status.unwrap().success());
+        };
+        lock("uchg");
+        let files = dirs.files(&[&cached], 1 << 20);
+        lock("nouchg");
+        std::fs::remove_dir_all(files.snapshot_dir.unwrap()).unwrap();
     }
 
     #[cfg(unix)]

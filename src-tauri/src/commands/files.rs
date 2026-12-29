@@ -26,7 +26,10 @@ const PREVIEW_PICTURE_EDGE: u32 = 1600;
 /// Apart from the capture slots: a file on a sleeping volume must not delay saving a
 /// screenshot.
 static PICTURE_SLOTS: Semaphore = Semaphore::const_new(2);
-static DISK_SLOTS: Semaphore = Semaphore::const_new(8);
+/// Status checks and lookups for pictures are counted apart, since a check on a dead volume
+/// keeps its slot until the system gives up.
+static STATUS_SLOTS: Semaphore = Semaphore::const_new(8);
+static LOOKUP_SLOTS: Semaphore = Semaphore::const_new(8);
 
 /// Items whose files could not be drawn. Asking again on every scroll would be wasted
 /// work; a restart or copying the file again gives them another chance.
@@ -37,9 +40,12 @@ pub fn retry_thumbnail(id: &str) {
 }
 
 /// A quick look at the disk. None if the volume does not answer in time.
-async fn on_disk<T: Send + 'static>(look: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+async fn on_disk<T: Send + 'static>(
+    slots: &'static Semaphore,
+    look: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
     let run = async {
-        let permit = DISK_SLOTS.acquire().await.ok()?;
+        let permit = slots.acquire().await.ok()?;
         let look = move || {
             let _permit = permit;
             look()
@@ -79,7 +85,7 @@ pub async fn ensure_thumbnail(pool: &SqlitePool, id: &str) -> Result<Option<Vec<
         return Ok(None);
     }
     // Before taking a slot, so that a dead volume cannot keep all other pictures waiting.
-    let Some(source) = on_disk(move || picture_source(&location)).await else {
+    let Some(source) = find_picture_source(location).await else {
         return Ok(None);
     };
     let permit = PICTURE_SLOTS.acquire().await.map_err(|e| e.to_string())?;
@@ -129,6 +135,16 @@ fn picture_source(location: &FileLocation) -> Result<(PathBuf, FileKind), String
     Ok((path, kind))
 }
 
+/// None if the volume does not answer. Stored images are ours and need no check.
+async fn find_picture_source(
+    location: FileLocation,
+) -> Option<Result<(PathBuf, FileKind), String>> {
+    if location.image_path.is_some() {
+        return Some(picture_source(&location));
+    }
+    on_disk(&LOOKUP_SLOTS, move || picture_source(&location)).await
+}
+
 /// Get the thumbnail for a single clipboard item (lazy loading).
 /// Raw binary response (ArrayBuffer in JS); `Vec<u8>` would serialize as a JSON
 /// number array several times the PNG size. Empty body = no thumbnail.
@@ -149,7 +165,7 @@ pub async fn get_preview_picture(
     id: String,
 ) -> Result<tauri::ipc::Response, String> {
     let location = location(&db.0, &id).await?;
-    let source = on_disk(move || picture_source(&location))
+    let source = find_picture_source(location)
         .await
         .unwrap_or_else(|| Err("The volume does not answer".into()));
     let permit = PICTURE_SLOTS.acquire().await.map_err(|e| e.to_string())?;
@@ -215,7 +231,7 @@ pub async fn get_file_status(db: State<'_, DbPool>, id: String) -> Result<FileSt
     let has_thumbnail = queries::has_thumbnail(&db.0, &id)
         .await
         .map_err(|e| e.to_string())?;
-    let (total, missing) = on_disk(move || {
+    let (total, missing) = on_disk(&STATUS_SLOTS, move || {
         let files = resolve(&location);
         let missing = files.iter().filter(|f| f.available.is_none()).count();
         (files.len(), missing)
