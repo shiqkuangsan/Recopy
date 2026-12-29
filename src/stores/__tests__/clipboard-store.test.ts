@@ -887,6 +887,38 @@ describe("useClipboardStore", () => {
       },
     );
 
+    it("reloads when a row belongs after the page that is still loading", async () => {
+      await load(fullPage("m"));
+      const page = deferred<ClipboardItem[]>();
+      mockedInvoke.mockReturnValueOnce(page.promise);
+      const more = useClipboardStore.getState().fetchMore();
+      const reload = vi.fn();
+      mockedInvoke.mockResolvedValueOnce(mockItem({ id: "late", updated_at: at("08:00:00") }));
+      await expect(useClipboardStore.getState().applyChange("late", reload)).resolves.toBe(false);
+      expect(reload).toHaveBeenCalledOnce();
+      page.resolve([]);
+      await more;
+    });
+
+    it("opens with the scope chosen while it waited for a pending change", async () => {
+      await load([mockItem({ id: "a" })]);
+      const read = deferred<ClipboardItem | null>();
+      mockedInvoke.mockReturnValueOnce(read.promise);
+      const store = useClipboardStore.getState();
+      const change = store.applyChange("c", store.markDirty);
+      const shown = store.onPanelShow("latest");
+      await vi.waitFor(() => expect(mockedInvoke).toHaveBeenCalledOnce());
+      store.setSearchQuery("q2");
+      mockedInvoke.mockClear();
+      mockedInvoke.mockResolvedValue([mockItem({ id: "match" })]);
+      read.resolve(null);
+      await Promise.all([change, shown]);
+      expect(mockedInvoke.mock.calls.map(([command]) => command)).toEqual([
+        "search_clipboard_items",
+      ]);
+      expect(ids()).toEqual(["match"]);
+    });
+
     it("removes a deleted item and leaves out other types", async () => {
       useClipboardStore.setState({ filterType: "image" });
       await load([mockItem({ id: "img", content_type: "image" })]);
