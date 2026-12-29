@@ -1119,7 +1119,7 @@ fn start_clipboard_monitor(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         while rx.recv().await.is_some() {
             if let Some(captured) = capture_clipboard(&app_reader).await {
-                let bytes = clipboard::payload_size(&captured.1, captured.3.as_deref());
+                let bytes = captured_bytes(&captured);
                 captured_tx.push(captured, bytes).await;
             }
         }
@@ -1200,6 +1200,12 @@ async fn capture_clipboard(app: &tauri::AppHandle) -> Option<CapturedClipboard> 
     let captured = extract_clipboard_content(app).await?;
     log::info!("Clipboard changed: type={}", captured.0.as_str());
     Some(captured)
+}
+
+/// Everything a captured clip keeps in memory. Text is held twice: as content and as a string.
+fn captured_bytes((_, content, plain_text, rich_content, ..): &CapturedClipboard) -> usize {
+    clipboard::payload_size(content, rich_content.as_deref())
+        .saturating_add(plain_text.as_ref().map_or(0, String::len))
 }
 
 async fn store_captured(app: &tauri::AppHandle, captured: CapturedClipboard) {
@@ -1402,6 +1408,19 @@ mod tests {
         for clip in 0..1000 {
             assert_eq!(captured.recv().await.unwrap().0, clip);
         }
+    }
+
+    #[test]
+    fn a_captured_clip_counts_every_copy_of_its_text() {
+        let clip = (
+            ContentType::RichText,
+            vec![0; 10],
+            Some("x".repeat(10)),
+            Some(vec![0; 5]),
+            None,
+            None,
+        );
+        assert_eq!(captured_bytes(&clip), 25);
     }
 
     #[tokio::test]
