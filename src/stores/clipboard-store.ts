@@ -301,6 +301,14 @@ export const useClipboardStore = create<ClipboardState>((set, get) => {
     const loaded = get().items.find((existing) => existing.id === id);
     // The system clock went back: the row may now sort among rows that are not loaded.
     if (item && loaded && get().hasMore && item.updated_at < loaded.updated_at) return false;
+    // A page on its way may have been read before this row existed, and would then hide it.
+    const last = get().items[get().items.length - 1];
+    if (item && !loaded && last && get().hasMore && get().isFetchingMore) {
+      const afterLast =
+        item.updated_at < last.updated_at ||
+        (item.updated_at === last.updated_at && item.id < last.id);
+      if (afterLast) return false;
+    }
     const selectionSnapshot = takeSelectionSnapshot();
     set((state) => {
       const rest = state.items.filter((existing) => existing.id !== id);
@@ -538,11 +546,12 @@ export const useClipboardStore = create<ClipboardState>((set, get) => {
 
     onPanelShow: async (selectionMode = "preserve") => {
       // Preserve current list scope. Selection can either keep the previous item or reset to latest.
-      const { searchQuery, viewMode } = get();
       const preserveSelection = selectionMode !== "latest";
       const selectFirst = selectionMode === "latest";
       // "Latest" must see a clip whose merge, or reload instead of it, is still on its way.
       if (pendingChanges.size > 0) await Promise.allSettled(pendingChanges);
+      // Read after the wait: the user may have searched or switched views meanwhile.
+      const { searchQuery, viewMode } = get();
       const needsRefresh =
         get().dirty || get().items.length === 0 || loadedScopeKey !== currentScopeKey();
 

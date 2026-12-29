@@ -1118,23 +1118,6 @@ async fn store_captured(
     let db = app.state::<DbPool>();
 
     let payload_bytes = clip_util::payload_size(&content, rich_content.as_deref());
-    // Files were limited while capturing: a reference to a large one costs nothing.
-    if files.is_none() {
-        // Size check with dynamic limit from settings
-        let max_size_mb = queries::get_setting(&db.0, "max_item_size_mb")
-            .await
-            .unwrap_or(None)
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(clip_util::DEFAULT_MAX_ITEM_SIZE_MB);
-        if clip_util::exceeds_size_limit(payload_bytes, max_size_mb) {
-            log::info!(
-                "Clipboard content exceeds size limit ({}B > {}MB), skipping",
-                payload_bytes,
-                max_size_mb
-            );
-            return Ok(None);
-        }
-    }
 
     // Compute hash for dedup
     let hash =
