@@ -124,7 +124,7 @@ fn remove_owned_paths(paths: Vec<String>) {
 
 /// Like remove_owned_paths, after deleting many rows: one of them may have been favorited
 /// or copied again since the paths were listed, and then it is still there.
-async fn remove_abandoned_paths(pool: &sqlx::SqlitePool, mut paths: Vec<String>) {
+pub async fn remove_abandoned_paths(pool: &sqlx::SqlitePool, mut paths: Vec<String>) {
     if paths.is_empty() {
         return;
     }

@@ -337,9 +337,7 @@ pub fn run() {
                         Ok(deleted) if deleted > 0 => {
                             log::info!("Startup retention cleanup: removed {} items", deleted);
                             let _ = app_handle_ret.emit("clipboard-changed", serde_json::json!({}));
-                            for path in owned {
-                                clipboard::storage::remove_owned(path.as_ref());
-                            }
+                            clip_cmd::remove_abandoned_paths(&pool.0, owned).await;
                         }
                         Err(e) => log::warn!("Startup retention cleanup failed: {}", e),
                         _ => {}
@@ -1128,16 +1126,14 @@ fn start_clipboard_monitor(app: tauri::AppHandle) {
     // An event carries no content, so the clipboard has to be read before the next copy
     // replaces it. Reading and storing are separate workers: a slow database write (such
     // as startup compaction) then delays storing, but loses nothing in between.
-    let (captured_tx, mut captured_rx) =
-        tokio::sync::mpsc::channel::<CapturedClipboard>(CAPTURED_QUEUE);
+    let (captured_tx, mut captured_rx) = capture_queue(CAPTURE_QUEUE_BYTES);
 
     let app_reader = app_clone.clone();
     tauri::async_runtime::spawn(async move {
         while rx.recv().await.is_some() {
-            if let Some(captured) = capture_clipboard(&app_reader).await
-                && captured_tx.send(captured).await.is_err()
-            {
-                break;
+            if let Some(captured) = capture_clipboard(&app_reader).await {
+                let bytes = captured_bytes(&captured);
+                captured_tx.push(captured, bytes).await;
             }
         }
     });
@@ -1145,7 +1141,7 @@ fn start_clipboard_monitor(app: tauri::AppHandle) {
     // Single writer — stores clips one at a time, in the order they were copied
     let app_writer = app_clone.clone();
     tauri::async_runtime::spawn(async move {
-        while let Some(captured) = captured_rx.recv().await {
+        while let Some((captured, _memory)) = captured_rx.recv().await {
             store_captured(&app_writer, captured).await;
         }
     });
@@ -1169,9 +1165,42 @@ fn start_clipboard_monitor(app: tauri::AppHandle) {
     });
 }
 
-/// Clips read but not stored yet. Each holds its full content in memory, so keep it
-/// small; when full, reading waits as well.
-const CAPTURED_QUEUE: usize = 8;
+/// Memory for clips read but not stored yet; only when it is used up does reading wait.
+/// Counting clips instead would make a burst of short texts wait, and lose some of them.
+const CAPTURE_QUEUE_BYTES: usize = 256 * 1024 * 1024;
+
+struct CaptureQueue<T> {
+    tx: tokio::sync::mpsc::UnboundedSender<(T, tokio::sync::OwnedSemaphorePermit)>,
+    memory: std::sync::Arc<tokio::sync::Semaphore>,
+    max_bytes: usize,
+}
+
+/// The receiver frees a clip's memory by dropping the permit that comes with it.
+fn capture_queue<T>(
+    max_bytes: usize,
+) -> (
+    CaptureQueue<T>,
+    tokio::sync::mpsc::UnboundedReceiver<(T, tokio::sync::OwnedSemaphorePermit)>,
+) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let memory = std::sync::Arc::new(tokio::sync::Semaphore::new(max_bytes));
+    let queue = CaptureQueue {
+        tx,
+        memory,
+        max_bytes,
+    };
+    (queue, rx)
+}
+
+impl<T> CaptureQueue<T> {
+    async fn push(&self, clip: T, bytes: usize) {
+        // A clip larger than the whole budget waits until it is alone.
+        let permits = bytes.clamp(1, self.max_bytes) as u32;
+        if let Ok(permit) = self.memory.clone().acquire_many_owned(permits).await {
+            let _ = self.tx.send((clip, permit));
+        }
+    }
+}
 
 async fn capture_clipboard(app: &tauri::AppHandle) -> Option<CapturedClipboard> {
     // Skip self-initiated clipboard writes to avoid redundant processing
@@ -1184,6 +1213,12 @@ async fn capture_clipboard(app: &tauri::AppHandle) -> Option<CapturedClipboard> 
     let captured = extract_clipboard_content(app).await?;
     log::info!("Clipboard changed: type={}", captured.content_type.as_str());
     Some(captured)
+}
+
+/// Everything a captured clip keeps in memory. Text is held twice: as content and as a string.
+fn captured_bytes(captured: &CapturedClipboard) -> usize {
+    clipboard::payload_size(&captured.content, captured.rich_content.as_deref())
+        .saturating_add(captured.plain_text.len())
 }
 
 async fn store_captured(app: &tauri::AppHandle, captured: CapturedClipboard) {
@@ -1333,6 +1368,45 @@ fn read_clipboard_content(app: &tauri::AppHandle, max_size_mb: usize) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_blocked_writer_does_not_stop_a_burst_of_copies_from_being_read() {
+        let (queue, mut captured) = capture_queue(CAPTURE_QUEUE_BYTES);
+        // Nothing is received meanwhile, as when compaction holds the write lock.
+        let burst = async {
+            for clip in 0..1000 {
+                queue.push(clip, 1024).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), burst)
+            .await
+            .expect("reading must not wait for the writer");
+        for clip in 0..1000 {
+            assert_eq!(captured.recv().await.unwrap().0, clip);
+        }
+    }
+
+    #[test]
+    fn a_captured_clip_counts_every_copy_of_its_text() {
+        let clip = CapturedClipboard {
+            rich_content: Some(vec![0; 5]),
+            ..CapturedClipboard::new(ContentType::RichText, vec![0; 10], "x".repeat(10))
+        };
+        assert_eq!(captured_bytes(&clip), 25);
+    }
+
+    #[tokio::test]
+    async fn the_capture_queue_stays_within_its_memory_budget() {
+        let (queue, mut captured) = capture_queue(100);
+        queue.push("small", 60).await;
+        let mut oversized = std::pin::pin!(queue.push("oversized", 500));
+        let wait = Duration::from_millis(20);
+        assert!(tokio::time::timeout(wait, &mut oversized).await.is_err());
+
+        drop(captured.recv().await);
+        oversized.await;
+        assert_eq!(captured.recv().await.unwrap().0, "oversized");
+    }
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| value.to_string()).collect()
