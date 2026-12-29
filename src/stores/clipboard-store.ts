@@ -34,7 +34,8 @@ interface ClipboardState {
   updateNoteTitle: (id: string, title: string) => Promise<void>;
   refreshOnChange: () => Promise<void>;
   /** Merge one changed item into the loaded list. False: the caller must reload. */
-  applyChange: (id: string) => Promise<boolean>;
+  /** Merge one changed item; `fallback` reloads when that is not possible. */
+  applyChange: (id: string, fallback?: () => Promise<void> | void) => Promise<boolean>;
   markDirty: () => void;
   fetchFavorites: () => Promise<void>;
   fetchMore: () => Promise<void>;
@@ -55,7 +56,8 @@ export const useClipboardStore = create<ClipboardState>((set, get) => {
   let inFlightFirstPage: { key: string; promise: Promise<void>; owner: symbol } | null = null;
   // Serialized so that two events for one item cannot land out of order.
   let mergeQueue: Promise<unknown> = Promise.resolve();
-  let pendingMerges = 0;
+  /** Merges on their way, each including its fallback reload. */
+  const pendingChanges = new Set<Promise<boolean>>();
   const nextRequestToken = () => {
     latestRequestToken += 1;
     return latestRequestToken;
@@ -286,8 +288,14 @@ export const useClipboardStore = create<ClipboardState>((set, get) => {
       loadedScopeKey === currentScopeKey()
     );
   };
-  /** Place the row where `ORDER BY updated_at DESC, id DESC` would; null removes it. */
+  /**
+   * Place the row where `ORDER BY updated_at DESC, id DESC` would; null removes it.
+   * Returns false when only a reload can tell where it belongs.
+   */
   const mergeItem = (id: string, item: ClipboardItem | null) => {
+    const loaded = get().items.find((existing) => existing.id === id);
+    // The system clock went back: the row may now sort among rows that are not loaded.
+    if (item && loaded && get().hasMore && item.updated_at < loaded.updated_at) return false;
     const selectionSnapshot = takeSelectionSnapshot();
     set((state) => {
       const rest = state.items.filter((existing) => existing.id !== id);
@@ -301,7 +309,7 @@ export const useClipboardStore = create<ClipboardState>((set, get) => {
         );
         if (index !== -1) {
           items = [...rest.slice(0, index), item, ...rest.slice(index)];
-        } else if (!hasMore || rest.length < state.items.length) {
+        } else if (!hasMore || loaded) {
           // Nothing left to load, or it already was the last loaded row.
           items = [...rest, item];
         }
@@ -316,10 +324,9 @@ export const useClipboardStore = create<ClipboardState>((set, get) => {
       }
       return { items, hasMore, selectedIndex: resolveSelectedIndex(items, selectionSnapshot) };
     });
+    return true;
   };
-  const syncItem = async (id: string) => {
-    if (!(await get().applyChange(id))) await get().refreshOnChange();
-  };
+  const syncItem = (id: string) => get().applyChange(id, get().refreshOnChange);
 
   return {
     items: [],
@@ -400,7 +407,12 @@ export const useClipboardStore = create<ClipboardState>((set, get) => {
             selectedIndex: clampSelectedIndex(state.selectedIndex, items),
             loading: false,
             isFetchingMore: false,
-            dirty: state.dirty || droppedRequest,
+            // Search and pins cannot page, so a full list needs a reload to fill the gap.
+            dirty:
+              state.dirty ||
+              droppedRequest ||
+              ((state.viewMode === "pins" || state.searchQuery.trim() !== "") &&
+                state.items.length >= DEFAULT_PAGE_SIZE),
           };
         });
       } catch (e) {
@@ -451,7 +463,7 @@ export const useClipboardStore = create<ClipboardState>((set, get) => {
       }
     },
 
-    applyChange: async (id: string) => {
+    applyChange: async (id, fallback) => {
       const merge = async () => {
         if (!canMergeChange()) return false;
         const requestToken = latestRequestToken;
@@ -459,19 +471,24 @@ export const useClipboardStore = create<ClipboardState>((set, get) => {
           const item = await invoke<ClipboardItem | null>("get_clipboard_item", { id });
           // A reload or a scope switch started meanwhile and may predate this change.
           if (!isLatestRequest(requestToken) || !canMergeChange()) return false;
-          mergeItem(id, item);
-          return true;
+          return mergeItem(id, item);
         } catch (e) {
           console.error("Failed to load changed item:", e);
           return false;
         }
       };
-      pendingMerges += 1;
-      const result = mergeQueue.then(merge).finally(() => {
-        pendingMerges -= 1;
+      const merged = mergeQueue.then(merge);
+      mergeQueue = merged;
+      const change = merged.then(async (ok) => {
+        if (!ok) await fallback?.();
+        return ok;
       });
-      mergeQueue = result;
-      return result;
+      pendingChanges.add(change);
+      try {
+        return await change;
+      } finally {
+        pendingChanges.delete(change);
+      }
     },
 
     markDirty: () => {
@@ -519,8 +536,8 @@ export const useClipboardStore = create<ClipboardState>((set, get) => {
       const { searchQuery, viewMode } = get();
       const preserveSelection = selectionMode !== "latest";
       const selectFirst = selectionMode === "latest";
-      // "Latest" must see a clip whose merge is still on its way.
-      if (pendingMerges > 0) await mergeQueue;
+      // "Latest" must see a clip whose merge, or reload instead of it, is still on its way.
+      if (pendingChanges.size > 0) await Promise.allSettled(pendingChanges);
       const needsRefresh =
         get().dirty || get().items.length === 0 || loadedScopeKey !== currentScopeKey();
 

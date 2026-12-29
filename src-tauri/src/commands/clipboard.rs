@@ -1336,10 +1336,19 @@ type AppliedAppearance = (Option<tauri::Theme>, bool, bool);
 static APPLIED_APPEARANCE: std::sync::Mutex<Option<AppliedAppearance>> =
     std::sync::Mutex::new(None);
 
-/// Update main window visual effects to match the given theme. Applying replaces the
-/// native glass view of three windows, so an unchanged appearance returns early: this
-/// runs before every panel open.
+/// Update window visual effects to match the given theme. Always runs on the main thread
+/// (at once when already there), so overlapping updates cannot leave APPLIED_APPEARANCE
+/// describing a different appearance than the windows show.
 pub fn update_window_effects_for_theme(app: &AppHandle, theme: &str) {
+    let (handle, theme) = (app.clone(), theme.to_string());
+    if let Err(e) = app.run_on_main_thread(move || apply_window_effects(&handle, &theme)) {
+        log::warn!("Failed to schedule window effects: {}", e);
+    }
+}
+
+/// Applying replaces the native glass view of three windows, so an unchanged appearance
+/// returns early: this runs before every panel open.
+fn apply_window_effects(app: &AppHandle, theme: &str) {
     let is_system = !matches!(theme, "light" | "dark");
     // "vibrancy" = "false": solid CSS backgrounds instead of native materials,
     // whose colours depend on the desktop wallpaper.

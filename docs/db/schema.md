@@ -28,7 +28,7 @@ settings (key)                                              独立键值表
 | `content_type` | TEXT | NOT NULL, CHECK | 内容类型：`plain_text` \| `rich_text` \| `image` \| `file` \| `link` |
 | `plain_text` | TEXT | NOT NULL, DEFAULT `''` | 文本内容（图片类型时为空） |
 | `rich_content` | BLOB | 可空 | 富文本 RTF/HTML 二进制数据 |
-| `thumbnail` | BLOB | 可空 | 旧位置，现恒为空；只为兼容旧版本保留，缩略图见 `item_thumbnails` |
+| `thumbnail` | BLOB | 可空 | 旧位置，新写入恒为空；尚未搬迁的旧行可能仍有数据，当前位置见 `item_thumbnails` |
 | `image_path` | TEXT | 可空 | 原图文件路径（`app_data/images/YYYY-MM/{uuid}.png`） |
 | `file_path` | TEXT | 可空 | 源文件路径（file 类型使用） |
 | `file_name` | TEXT | NOT NULL, DEFAULT `''` | 显示用文件名 |
@@ -145,7 +145,7 @@ settings (key)                                              独立键值表
 |--------------------------|-------------|------|
 | `String` | TEXT | UUID、时间戳、枚举值 |
 | `Option<String>` | TEXT（可空） | `image_path`、`file_path`、`file_name` |
-| `Option<Vec<u8>>` | BLOB（可空） | `rich_content`、`item_thumbnails.data` |
+| `Option<Vec<u8>>` | BLOB（可空） | `rich_content`；缩略图读取也用它，没有缩略图时 `item_thumbnails` 无对应行（`data` 本身 NOT NULL） |
 | `i64` | INTEGER | `content_size` |
 | `bool` | BOOLEAN (INTEGER 0/1) | `is_favorited` |
 | `ContentType` enum | TEXT | 通过 `as_str()` / `from_str()` 序列化 |

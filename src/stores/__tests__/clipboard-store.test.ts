@@ -843,6 +843,50 @@ describe("useClipboardStore", () => {
       expect(ids().at(-1)).toBe("m500");
     });
 
+    it("reloads instead of merging when the clock moved a loaded row past the page", async () => {
+      await load(fullPage("m"));
+      const reload = vi.fn();
+      mockedInvoke.mockResolvedValueOnce(mockItem({ id: "m500", updated_at: at("08:00:00") }));
+      await expect(useClipboardStore.getState().applyChange("m500", reload)).resolves.toBe(false);
+      expect(reload).toHaveBeenCalledOnce();
+      expect(ids().at(-1)).toBe("m500");
+    });
+
+    it("selects the latest item when its merge fails while the panel opens", async () => {
+      await load([mockItem({ id: "a", updated_at: at("10:00:01") })]);
+      mockedInvoke
+        .mockRejectedValueOnce(new Error("busy"))
+        .mockResolvedValueOnce([
+          mockItem({ id: "c", updated_at: at("10:00:03") }),
+          mockItem({ id: "a", updated_at: at("10:00:01") }),
+        ]);
+      const store = useClipboardStore.getState();
+      const change = store.applyChange("c", store.refreshOnChange);
+      await store.onPanelShow("latest");
+      await change;
+      expect(ids()).toEqual(["c", "a"]);
+      expect(useClipboardStore.getState().selectedIndex).toBe(0);
+    });
+
+    it.each([
+      ["pins", "", true],
+      ["history", "query", true],
+      ["history", "", false],
+    ] as const)(
+      "after deleting from a full %s list with query '%s', dirty is %s",
+      async (viewMode, searchQuery, dirty) => {
+        useClipboardStore.setState({
+          items: fullPage("m"),
+          viewMode,
+          searchQuery,
+          dirty: false,
+        });
+        mockedInvoke.mockResolvedValueOnce(undefined);
+        await useClipboardStore.getState().deleteItem("m500");
+        expect(useClipboardStore.getState().dirty).toBe(dirty);
+      },
+    );
+
     it("removes a deleted item and leaves out other types", async () => {
       useClipboardStore.setState({ filterType: "image" });
       await load([mockItem({ id: "img", content_type: "image" })]);

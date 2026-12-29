@@ -1110,11 +1110,28 @@ fn start_clipboard_monitor(app: tauri::AppHandle) {
     // Bounded channel: listener only enqueues, worker processes sequentially
     let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(32);
 
-    // Single worker — processes clipboard events one at a time
-    let app_worker = app_clone.clone();
+    // An event carries no content, so the clipboard has to be read before the next copy
+    // replaces it. Reading and storing are separate workers: a slow database write (such
+    // as startup compaction) then delays storing, but loses nothing in between.
+    let (captured_tx, mut captured_rx) =
+        tokio::sync::mpsc::channel::<CapturedClipboard>(CAPTURED_QUEUE);
+
+    let app_reader = app_clone.clone();
     tauri::async_runtime::spawn(async move {
         while rx.recv().await.is_some() {
-            handle_clipboard_event(&app_worker).await;
+            if let Some(captured) = capture_clipboard(&app_reader).await
+                && captured_tx.send(captured).await.is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    // Single writer — stores clips one at a time, in the order they were copied
+    let app_writer = app_clone.clone();
+    tauri::async_runtime::spawn(async move {
+        while let Some(captured) = captured_rx.recv().await {
+            store_captured(&app_writer, captured).await;
         }
     });
 
@@ -1137,23 +1154,25 @@ fn start_clipboard_monitor(app: tauri::AppHandle) {
     });
 }
 
-async fn handle_clipboard_event(app: &tauri::AppHandle) {
+/// Clips read but not stored yet. Each holds its full content in memory, so keep it
+/// small; when full, reading waits as well.
+const CAPTURED_QUEUE: usize = 8;
+
+async fn capture_clipboard(app: &tauri::AppHandle) -> Option<CapturedClipboard> {
     // Skip self-initiated clipboard writes to avoid redundant processing
     if PENDING_INTERNAL_CLIPBOARD_WRITES.consume(Instant::now()) {
         log::info!("Skipping self-initiated clipboard change");
-        return;
+        return None;
     }
 
     // Determine content type and read clipboard
-    let (content_type, content, plain_text, rich_content, file_path, file_name) =
-        match extract_clipboard_content(app).await {
-            Some(data) => data,
-            None => return,
-        };
+    let captured = extract_clipboard_content(app).await?;
+    log::info!("Clipboard changed: type={}", captured.0.as_str());
+    Some(captured)
+}
 
-    log::info!("Clipboard changed: type={}", content_type.as_str());
-
-    // Process and store
+async fn store_captured(app: &tauri::AppHandle, captured: CapturedClipboard) {
+    let (content_type, content, plain_text, rich_content, file_path, file_name) = captured;
     let result = clip_cmd::process_clipboard_change(
         app,
         content_type,
