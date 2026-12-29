@@ -679,7 +679,15 @@ pub async fn show_preview_window(
 
     let mut detail = load_item_detail(&db, &id).await?;
     if detail.content_type == "file" {
-        detail.file = Some(file_cmd::build_preview(&db.0, &id).await?);
+        let file = file_cmd::build_preview(&db.0, &id).await?;
+        // The configured `**` scope leaves out hidden directories. Allow this one file
+        // instead of all of them.
+        if let Some(path) = &file.path
+            && let Err(e) = app.asset_protocol_scope().allow_file(path)
+        {
+            log::warn!("Failed to allow a file for preview: {}", e);
+        }
+        detail.file = Some(file);
     }
 
     let panel_position = crate::cached_setting(&app, "panel_position", "bottom");
@@ -825,7 +833,7 @@ fn calculate_preview_size(detail: &ItemDetail, available_w: f64, available_h: f6
     // Padding for text types: outer p-3 (24) + ReadableCard p-4 (32) = 56
     let text_pad = 56.0;
     let content_width = 600.0;
-    let line_height = 22.0; // matches text-sm leading-relaxed
+    let line_height = 22.75; // text-sm (14px) leading-relaxed (1.625)
     let min_h = 240.0;
     let max_w = available_w * 0.7;
     let max_h = available_h.max(min_h);

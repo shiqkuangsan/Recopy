@@ -40,6 +40,10 @@ settings (key)                                              独立键值表
 | `created_at` | TEXT | NOT NULL, DEFAULT `datetime('now')` | 创建时间（ISO 8601） |
 | `updated_at` | TEXT | NOT NULL, DEFAULT `datetime('now')` | 更新时间（去重时会刷新） |
 | `note_title` | TEXT | NOT NULL, DEFAULT `''` | 用户备注标题，参与搜索 |
+| `file_kind` | TEXT | NOT NULL, DEFAULT `''` | 文件类型，采集时由 `clipboard::file_kind` 判定；空表示尚未判定 |
+| `file_paths` | TEXT | 可空 | 一次复制多个文件时的全部路径（JSON 数组） |
+| `snapshot_dir` | TEXT | 可空 | 临时文件副本所在目录（`app_data/files/` 下），随条目一起删除 |
+| `pixel_hash` | TEXT | 可空 | 图片像素的哈希，同一张图换了封装格式也能去重 |
 
 **索引：**
 
@@ -50,7 +54,9 @@ settings (key)                                              独立键值表
 | `idx_clipboard_items_content_hash` | `content_hash` | 快速去重查找 |
 | `idx_clipboard_items_is_favorited` | `is_favorited` | 收藏列表查询 |
 
-列表排序、保留策略和去重用的复合索引见 `004`、`007`、`008` 迁移文件。
+列表排序、保留策略和去重用的复合索引见 `004`、`007`、`008` 迁移文件，图片筛选、副本目录和像素去重的索引见 `010`。
+
+**旧数据补全：** 迁移 `010` 只加列。应用启动后，`backfill_file_kinds` 在后台按文件名补上 `file_kind`，不访问磁盘上的文件。
 
 **去重机制：** 新内容进入时先计算 SHA-256 哈希，通过 `find_and_bump_by_hash` 查找是否已存在。若存在，只刷新 `updated_at` 到当前时间，不重复插入。
 
@@ -126,12 +132,13 @@ settings (key)                                              独立键值表
 
 ## 事务
 
-4 个函数使用显式事务保证多表操作的原子性：
+5 个函数使用显式事务保证多表操作的原子性：
 
 | 函数 | 涉及表 | 用途 |
 |------|--------|------|
 | `insert_item` | `clipboard_items` + `item_thumbnails` | 插入记录 + 缩略图 |
 | `move_inline_thumbnails` | `clipboard_items` + `item_thumbnails` | 分批搬迁旧缩略图 |
+| `backfill_file_kinds` | `clipboard_items` | 补全旧记录的文件类型 |
 | `clear_history` | `item_groups` + `clipboard_items` | 批量删除非收藏记录 |
 | `cleanup_by_retention` | `item_groups` + `clipboard_items` | 按保留策略清理过期记录 |
 

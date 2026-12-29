@@ -138,7 +138,8 @@ pub fn classify(path: &Path) -> FileKind {
         Some(kind) => kind,
         None => {
             let has_extension = name.trim_start_matches('.').contains('.');
-            has_extension
+            // macOS takes any `.bin` for a MacBinary archive; its bytes know better.
+            (has_extension && token != "bin")
                 .then(|| crate::platform::files::system_kind(&token))
                 .flatten()
                 .unwrap_or_else(|| sniff(&read_head(path)))
@@ -224,6 +225,7 @@ mod tests {
             write("blob.zzz", &[0, 159, 146, 150, 0, 1]),
             FileKind::Other
         );
+        assert_eq!(write("data.bin", &[0, 159, 146, 150]), FileKind::Other);
         assert_eq!(write("a.ts", b"export const a = 1;\n"), FileKind::Text);
         let mut stream = vec![0u8; 1024];
         for at in [0, 188, 376] {

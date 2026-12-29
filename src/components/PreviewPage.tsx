@@ -220,7 +220,7 @@ function fileTitle(detail: ItemDetail, t: TFunction): string {
 
 function fileInfo({ file, content_size }: ItemDetail): string {
   const encoding = file?.text && file.text.encoding !== "UTF-8" ? file.text.encoding : "";
-  const size = file?.kind === "folder" ? "" : formatSize(content_size);
+  const size = content_size ? formatSize(content_size) : "";
   return [encoding, size].filter(Boolean).join(" \u00B7 ");
 }
 

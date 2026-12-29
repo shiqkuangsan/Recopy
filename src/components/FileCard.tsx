@@ -42,7 +42,8 @@ export function FileCard({ item, selected, onClick }: FileCardProps) {
       : status.missing < status.total
         ? t("card.partlyMissing", { missing: status.missing })
         : t("card.sourceMissing");
-  const size = kind === "folder" ? "" : formatSize(item.content_size);
+  // Folders and app bundles have no size of their own.
+  const size = item.content_size ? formatSize(item.content_size) : "";
 
   return (
     <div

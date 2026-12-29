@@ -70,6 +70,8 @@ function Media({
   const [failed, setFailed] = useState(false);
   const mediaRef = useRef<HTMLMediaElement>(null);
   const src = assetUrl(file.path!, detail.revision);
+  // Many videos open on a black frame; the system picks a telling one.
+  const poster = useThumbnail(file.mode === "video" ? detail.id : null);
 
   useEffect(() => {
     if (closing) mediaRef.current?.pause();
@@ -96,6 +98,7 @@ function Media({
     <video
       ref={mediaRef as React.RefObject<HTMLVideoElement>}
       src={src}
+      poster={poster ?? undefined}
       controls
       preload="metadata"
       className="h-full w-full rounded-md bg-black/80"
@@ -127,7 +130,7 @@ function FileInfo({ detail }: { detail: ItemDetail }) {
         {missing ? (
           <p className="text-sm text-warning">{t("card.sourceMissing")}</p>
         ) : (
-          kind !== "folder" && (
+          detail.content_size > 0 && (
             <p className="text-sm text-muted-foreground">{formatSize(detail.content_size)}</p>
           )
         )}
