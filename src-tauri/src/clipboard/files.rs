@@ -94,7 +94,8 @@ pub struct CapturedFiles {
     pub paths: Vec<String>,
     pub kind: FileKind,
     /// Total bytes of the regular files; folders are not walked.
-    pub size: u64,
+    /// None if the files did not answer.
+    pub size: Option<u64>,
     pub snapshot_dir: Option<PathBuf>,
     /// Dedup key: the paths, or the content for files that were copied.
     pub identity: Vec<u8>,
@@ -111,7 +112,7 @@ impl CapturedFiles {
             },
             identity: paths.join("\0").into_bytes(),
             paths,
-            size: 0,
+            size: None,
             snapshot_dir: None,
         }
     }
@@ -189,7 +190,7 @@ pub fn capture(paths: Vec<String>, app_data: &Path, max_bytes: u64) -> Option<Fi
         identity: paths.join("\0").into_bytes(),
         paths,
         kind,
-        size,
+        size: Some(size),
         snapshot_dir: None,
     };
     if !temporary.is_empty() && snapshot_bytes <= max_bytes {
@@ -525,7 +526,7 @@ mod tests {
         let cached = dirs.file("Library/Caches/ime/note.txt", b"first");
         let own = dirs.file("Documents/note.txt", b"mine");
         let files = dirs.files(&[&cached, &own], 1 << 20);
-        assert_eq!((files.kind, files.size), (FileKind::Multiple, 9));
+        assert_eq!((files.kind, files.size), (FileKind::Multiple, Some(9)));
 
         std::fs::remove_file(&cached).unwrap();
         let resolved = resolve(&location(&files));
@@ -650,7 +651,7 @@ mod tests {
         // Root reads everything; then there is nothing to check here.
         if std::fs::metadata(&path).is_err() {
             let files = dirs.files(&[&path], 1 << 20);
-            assert_eq!((files.size, files.paths.len()), (0, 1));
+            assert_eq!((files.size, files.paths.len()), (Some(0), 1));
             assert!(resolve(&location(&files))[0].available.is_some());
         }
         mode(0o755).unwrap();
@@ -673,7 +674,7 @@ mod tests {
         let own = dirs.file("Documents/big.bin", &[1; 100]);
         for path in [&cached, &own] {
             let files = dirs.files(&[path], 10);
-            assert_eq!((files.size, files.snapshot_dir), (100, None));
+            assert_eq!((files.size, files.snapshot_dir), (Some(100), None));
         }
         assert!(!dirs.root.join("data/files").exists());
     }
@@ -693,7 +694,7 @@ mod tests {
         let dirs = Dirs::new();
         let folder = dirs.root.join("Documents").to_str().unwrap().to_string();
         let files = dirs.files(&[&folder], 1);
-        assert_eq!((files.kind, files.size), (FileKind::Folder, 0));
+        assert_eq!((files.kind, files.size), (FileKind::Folder, Some(0)));
         assert_eq!(files.paths_json(), None);
     }
 

@@ -1,5 +1,6 @@
 use crate::clipboard::{
     self as clip_util,
+    file_kind::FileKind,
     files::{CapturedFiles, SOURCE_MISSING, resolve},
     preview::PreviewMode,
 };
@@ -1070,27 +1071,17 @@ pub async fn process_clipboard_change(
         .files
         .as_ref()
         .and_then(|files| files.snapshot_dir.clone());
-    let is_drawn_reference = captured
+    let reference = captured
         .files
         .as_ref()
-        .is_some_and(|files| files.snapshot_dir.is_none() && files.kind.has_thumbnail());
+        .filter(|files| files.snapshot_dir.is_none())
+        .map(|files| (files.kind, files.size));
     let result = store_captured(app, captured).await;
-    // A reference is recognized by its path, so the file may look different by now.
-    if is_drawn_reference && let Ok(Some((id, false))) = &result {
-        let (app, id) = (app.clone(), id.clone());
-        tauri::async_runtime::spawn(async move {
-            let pool = app.state::<DbPool>().0.clone();
-            match file_cmd::redraw_thumbnail(&pool, &id).await {
-                Ok(true) => {
-                    let _ = app.emit(
-                        "clipboard-changed",
-                        serde_json::json!({ "id": id, "redrawn": true }),
-                    );
-                }
-                Ok(false) => {}
-                Err(e) => log::warn!("Failed to redraw thumbnail: {}", e),
-            }
-        });
+    // A reference is recognized by its path, so the file may be a different one by now.
+    if let Some((kind, size)) = reference
+        && let Ok(Some((id, false))) = &result
+    {
+        refresh_reference(app, id, kind, size).await;
     }
     // A copy made for this capture belongs to nobody unless a new item took it. After an
     // error that is not certain; the cleanup at the next start decides.
@@ -1100,6 +1091,32 @@ pub async fn process_clipboard_change(
         remove_owned_paths(vec![dir.to_string_lossy().to_string()]);
     }
     result.map(|stored| stored.map(|(id, _)| id))
+}
+
+/// Record what a file is like now that it was copied again.
+async fn refresh_reference(app: &AppHandle, id: &str, kind: FileKind, size: Option<u64>) {
+    let pool = app.state::<DbPool>().0.clone();
+    if let Some(size) = size
+        && let Err(e) = queries::update_file_facts(&pool, id, kind.as_str(), size as i64).await
+    {
+        log::warn!("Failed to update a file's size: {}", e);
+    }
+    if !kind.has_thumbnail() {
+        return;
+    }
+    let (app, id) = (app.clone(), id.to_string());
+    tauri::async_runtime::spawn(async move {
+        match file_cmd::redraw_thumbnail(&pool, &id).await {
+            Ok(true) => {
+                let _ = app.emit(
+                    "clipboard-changed",
+                    serde_json::json!({ "id": id, "redrawn": true }),
+                );
+            }
+            Ok(false) => {}
+            Err(e) => log::warn!("Failed to redraw thumbnail: {}", e),
+        }
+    });
 }
 
 /// Returns the item's id and whether it is a new one.
@@ -1193,7 +1210,7 @@ async fn store_captured(
     let mut file_name = None;
     let mut wants_thumbnail = false;
     if let Some(files) = files {
-        content_size = files.size as i64;
+        content_size = files.size.unwrap_or(0) as i64;
         file_name = Some(files.file_name());
         file_path = files.paths.first().cloned();
         wants_thumbnail = files.kind.has_thumbnail();

@@ -92,6 +92,22 @@ pub async fn get_snapshots_by_hash(
     .await
 }
 
+/// A referenced file may have been edited since it was first copied.
+pub async fn update_file_facts(
+    pool: &SqlitePool,
+    id: &str,
+    kind: &str,
+    size: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE clipboard_items SET file_kind = ?, content_size = ? WHERE id = ?")
+        .bind(kind)
+        .bind(size)
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Give an item an identity nothing else can have, so that no new copy is merged into it.
 pub async fn release_hash(pool: &SqlitePool, id: &str) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE clipboard_items SET content_hash = content_hash || ':' || id WHERE id = ?")

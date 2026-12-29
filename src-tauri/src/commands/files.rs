@@ -436,7 +436,10 @@ mod tests {
         else {
             panic!("the copy was lost");
         };
-        assert_eq!((kept.kind, kept.snapshot_dir), (FileKind::Pdf, None));
+        assert_eq!(
+            (kept.kind, kept.size, kept.snapshot_dir),
+            (FileKind::Pdf, None, None)
+        );
         assert_eq!(
             (kept.identity, kept.paths),
             (paths[0].clone().into(), paths.clone())
@@ -507,6 +510,24 @@ mod tests {
         let location = location(&pool, &id).await.unwrap();
         assert_eq!(location.snapshot_dir.as_deref(), kept.to_str());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_file_copied_again_gets_its_present_size() {
+        let pool = crate::db::test_pool().await;
+        let [edited, other] = ["/a.txt", "/b.txt"].map(Path::new);
+        let id = file_item(&pool, edited, FileKind::Other).await;
+        let other = file_item(&pool, other, FileKind::Other).await;
+        queries::update_file_facts(&pool, &id, "text", 5000)
+            .await
+            .unwrap();
+        let item = queries::get_list_item(&pool, &id).await.unwrap().unwrap();
+        assert_eq!((item.content_size, item.file_kind.as_str()), (5000, "text"));
+        let other = queries::get_list_item(&pool, &other)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(other.content_size, 1);
     }
 
     #[tokio::test]
