@@ -11,6 +11,8 @@ use std::path::Path;
 const MAX_TEXT_BYTES: u64 = 256 * 1024;
 const MAX_TEXT_LINES: usize = 2000;
 const MAX_ENTRIES: usize = 300;
+/// A folder can hold millions of files; past this many the rest go uncounted.
+const MAX_FOLDER_SCAN: usize = 10_000;
 /// Compressed tarballs have no index: listing one means unpacking it, up to this much.
 const MAX_UNPACKED_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -154,7 +156,7 @@ pub fn build(location: &FileLocation) -> FilePreview {
         }
         FileKind::Folder | FileKind::Archive | FileKind::Multiple => {
             preview.entries = if kind == FileKind::Folder {
-                list_folder(&path).ok()
+                list_folder(&path, MAX_FOLDER_SCAN).ok()
             } else {
                 list_archive(&path)
             };
@@ -226,12 +228,15 @@ fn sort_entries(items: &mut [Entry]) {
     items.sort_by_cached_key(|entry| (entry.kind != FileKind::Folder, entry.name.to_lowercase()));
 }
 
-fn list_folder(path: &Path) -> std::io::Result<Entries> {
-    let mut children: Vec<_> = std::fs::read_dir(path)?
+fn list_folder(path: &Path, limit: usize) -> std::io::Result<Entries> {
+    let mut listing = std::fs::read_dir(path)?;
+    let mut children: Vec<_> = listing
+        .by_ref()
+        .take(limit)
         .flatten()
         .filter(|child| !child.file_name().to_string_lossy().starts_with('.'))
         .collect();
-    let total = children.len();
+    let total = listing.next().is_none().then_some(children.len());
     // Reading details of every file in a huge folder is what makes this slow, so choose
     // the ones to show first.
     children.sort_by_cached_key(|child| {
@@ -249,10 +254,7 @@ fn list_folder(path: &Path) -> std::io::Result<Entries> {
         })
         .collect();
     sort_entries(&mut items);
-    Ok(Entries {
-        items,
-        total: Some(total),
-    })
+    Ok(Entries { items, total })
 }
 
 /// None for formats we cannot list (7z, rar...) and damaged archives.
@@ -481,6 +483,9 @@ mod tests {
         std::fs::write(folder.join(".hidden"), b"").unwrap();
         let entries = build(&at(&folder)).entries.unwrap();
         assert_eq!(entries.total, Some(2));
+        assert_eq!(list_folder(&folder, 3).unwrap().total, Some(2));
+        let partial = list_folder(&folder, 2).unwrap();
+        assert!(partial.items.len() <= 2 && partial.total.is_none());
         let listed: Vec<_> = entries
             .items
             .iter()
