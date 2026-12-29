@@ -1208,6 +1208,22 @@ fn captured_bytes((_, content, plain_text, rich_content, ..): &CapturedClipboard
         .saturating_add(plain_text.as_ref().map_or(0, String::len))
 }
 
+fn within_size_limit(
+    (_, content, _, rich_content, ..): &CapturedClipboard,
+    max_size_mb: usize,
+) -> bool {
+    let bytes = clipboard::payload_size(content, rich_content.as_deref());
+    let fits = !clipboard::exceeds_size_limit(bytes, max_size_mb);
+    if !fits {
+        log::info!(
+            "Clipboard content exceeds size limit ({}B > {}MB), skipping",
+            bytes,
+            max_size_mb
+        );
+    }
+    fits
+}
+
 async fn store_captured(app: &tauri::AppHandle, captured: CapturedClipboard) {
     let (content_type, content, plain_text, rich_content, file_path, file_name) = captured;
     let result = clip_cmd::process_clipboard_change(
@@ -1260,7 +1276,8 @@ async fn extract_clipboard_content(app: &tauri::AppHandle) -> Option<CapturedCli
     })
     .await
     {
-        Ok(content) => content,
+        // Checked before queueing, so an oversized clip never waits there in memory.
+        Ok(content) => content.filter(|captured| within_size_limit(captured, max_size_mb)),
         Err(error) => {
             log::warn!("Clipboard read task failed: {}", error);
             None
@@ -1408,6 +1425,17 @@ mod tests {
         for clip in 0..1000 {
             assert_eq!(captured.recv().await.unwrap().0, clip);
         }
+    }
+
+    #[test]
+    fn a_clip_over_the_item_limit_is_dropped_before_queueing() {
+        let clip = |text: usize, rich: usize| {
+            let rich = Some(vec![0; rich]);
+            (ContentType::RichText, vec![0; text], None, rich, None, None)
+        };
+        const MB: usize = 1024 * 1024;
+        assert!(within_size_limit(&clip(MB / 2, MB / 2), 1));
+        assert!(!within_size_limit(&clip(MB / 2, MB / 2 + 1), 1));
     }
 
     #[test]
