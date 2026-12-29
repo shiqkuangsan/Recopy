@@ -181,6 +181,7 @@ pub async fn build_preview(pool: &SqlitePool, id: &str) -> Result<FilePreview, S
 pub struct FileStatus {
     pub total: usize,
     pub missing: usize,
+    pub has_thumbnail: bool,
 }
 
 /// How many of an item's files are still there. A volume that does not answer counts as
@@ -188,25 +189,28 @@ pub struct FileStatus {
 #[tauri::command]
 pub async fn get_file_status(db: State<'_, DbPool>, id: String) -> Result<FileStatus, String> {
     let location = location(&db.0, &id).await?;
+    let has_thumbnail = queries::has_thumbnail(&db.0, &id)
+        .await
+        .map_err(|e| e.to_string())?;
     let check = async {
         let permit = STATUS_SLOTS.acquire().await.map_err(|e| e.to_string())?;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let files = resolve(&location);
-            FileStatus {
-                total: files.len(),
-                missing: files.iter().filter(|f| f.available.is_none()).count(),
-            }
+            let missing = files.iter().filter(|f| f.available.is_none()).count();
+            (files.len(), missing)
         })
         .await
         .map_err(|e| e.to_string())
     };
-    tokio::time::timeout(DISK_TIMEOUT, check)
+    let (total, missing) = tokio::time::timeout(DISK_TIMEOUT, check)
         .await
-        .unwrap_or(Ok(FileStatus {
-            total: 0,
-            missing: 0,
-        }))
+        .unwrap_or(Ok((0, 0)))?;
+    Ok(FileStatus {
+        total,
+        missing,
+        has_thumbnail,
+    })
 }
 
 /// Run a file manager action on the item's first available file, then hide the panel.

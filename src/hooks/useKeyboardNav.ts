@@ -348,14 +348,14 @@ export function useKeyboardNav() {
             );
             const copyOperation =
               selectedText !== null
-                ? copyTextToClipboard(selectedText)
+                ? copyTextToClipboard(selectedText).then(() => true)
                 : selectedItem
                   ? copyToClipboard(selectedItem)
                   : null;
             if (copyOperation) {
               copyOperation
-                .then(() => {
-                  useCopyHud.getState().show();
+                .then((copied) => {
+                  if (copied) useCopyHud.getState().show();
                 })
                 .catch((error) => {
                   console.error("Failed to copy preview selection:", error);

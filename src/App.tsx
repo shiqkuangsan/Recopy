@@ -9,6 +9,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { Button } from "./components/ui/button";
 import { CopyHudView } from "./components/CopyHud";
 import { NoteEditor } from "./components/NoteEditor";
+import { Toast } from "./components/Toast";
 import { SearchBar } from "./components/SearchBar";
 import { TypeFilter } from "./components/TypeFilter";
 import { ViewTabs } from "./components/ViewTabs";
@@ -234,6 +235,7 @@ function MainApp() {
           <ClipboardList />
         </div>
       </div>
+      <Toast />
       <NoteEditor />
     </div>
   );

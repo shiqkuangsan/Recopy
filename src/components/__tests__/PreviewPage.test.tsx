@@ -174,7 +174,10 @@ describe("PreviewPage text selection", () => {
       await act(async () => {
         await vi.advanceTimersByTimeAsync(100);
       });
-      expect(mockedInvoke).toHaveBeenCalledWith("get_current_preview", { knownId: "item-1" });
+      expect(mockedInvoke).toHaveBeenCalledWith("get_current_preview", {
+        knownId: "item-1",
+        knownRevision: 0,
+      });
       expect(screen.getByText(plainTextDetail.plain_text)).toBeInTheDocument();
       expect(document.querySelector(".preview-exit")).not.toBeNull();
       unmount();
@@ -486,61 +489,35 @@ describe("PreviewPage text selection", () => {
     expect(removeAllRanges).toHaveBeenCalled();
   });
 
-  it("ignores a late text-file response after the preview switches files", async () => {
-    const fileA: ItemDetail = {
+  it("shows an edited file again and lets go of it once the preview is hidden", async () => {
+    const file = (content: string, revision: number): ItemDetail => ({
       id: "file-a",
       content_type: "file",
-      plain_text: "",
+      plain_text: "/tmp/a.txt",
       file_path: "/tmp/a.txt",
       file_name: "a.txt",
       content_size: 10,
-    };
-    const fileB: ItemDetail = {
-      ...fileA,
-      id: "file-b",
-      file_path: "/tmp/b.txt",
-      file_name: "b.txt",
-    };
-    let currentDetail = fileA;
-    const readA = deferred<{ content: string; truncated: boolean; total_lines: number }>();
-    const readB = deferred<{ content: string; truncated: boolean; total_lines: number }>();
-    mockedInvoke.mockImplementation((command, args) => {
-      if (command === "get_current_preview") {
-        return Promise.resolve({ detail: currentDetail, closing: false });
-      }
-      if (command === "read_file_preview") {
-        const path = (args as { path: string }).path;
-        return path === fileA.file_path ? readA.promise : readB.promise;
-      }
-      if (command === "get_settings") {
-        return Promise.resolve({});
-      }
-      return Promise.resolve(null);
+      revision,
+      file: {
+        mode: "text",
+        kind: "text",
+        path: "/tmp/a.txt",
+        missing: false,
+        text: { content, truncated: false, encoding: "UTF-8" },
+      },
     });
+    let response: object = { detail: file("before", 1), closing: false, active: true };
+    mockedInvoke.mockImplementation((command) =>
+      Promise.resolve(command === "get_current_preview" ? response : null),
+    );
     render(<PreviewPage />);
-    await waitFor(() => {
-      expect(mockedInvoke).toHaveBeenCalledWith("read_file_preview", { path: fileA.file_path });
-    });
+    expect(await screen.findByText("before")).toBeInTheDocument();
 
-    currentDetail = fileB;
-    await act(() => new Promise((resolve) => setTimeout(resolve, 120)));
-    await waitFor(() => {
-      expect(mockedInvoke).toHaveBeenCalledWith("read_file_preview", { path: fileB.file_path });
-    });
-    await act(async () => {
-      readB.resolve({ content: "content from B", truncated: false, total_lines: 1 });
-      await readB.promise;
-    });
-    expect(await screen.findByText("content from B")).toBeInTheDocument();
+    response = { detail: file("after", 2), closing: false, active: true };
+    expect(await screen.findByText("after")).toBeInTheDocument();
+    expect(screen.queryByText("before")).not.toBeInTheDocument();
 
-    await act(async () => {
-      readA.resolve({ content: "late content from A", truncated: false, total_lines: 1 });
-      await readA.promise;
-    });
-
-    await waitFor(() => {
-      expect(screen.queryByText("late content from A")).not.toBeInTheDocument();
-      expect(screen.getByText("content from B")).toBeInTheDocument();
-    });
+    response = { detail: null, closing: false, active: false };
+    await waitFor(() => expect(screen.queryByText("after")).not.toBeInTheDocument());
   });
 });

@@ -1,6 +1,15 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
-import { pasteItem, copyTextToClipboard, copyToClipboard, pasteAsPlainText } from "../paste";
+import {
+  copyFilePath,
+  copyTextToClipboard,
+  copyToClipboard,
+  openFile,
+  pasteAsPlainText,
+  pasteItem,
+  pasteThumbnail,
+} from "../paste";
+import { useToastStore } from "../../stores/toast-store";
 import type { ClipboardItem } from "../types";
 import { useClipboardStore } from "../../stores/clipboard-store";
 import { useSettingsStore } from "../../stores/settings-store";
@@ -172,7 +181,7 @@ describe("pasteItem", () => {
     const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     mockedInvoke.mockRejectedValueOnce(new Error("paste failed"));
 
-    await expect(pasteItem(mockItem())).resolves.toBeUndefined();
+    await expect(pasteItem(mockItem())).resolves.toBe(false);
 
     expect(consoleSpy).toHaveBeenCalledWith("Failed to paste item:", expect.any(Error));
     consoleSpy.mockRestore();
@@ -241,7 +250,7 @@ describe("copyToClipboard", () => {
     const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     mockedInvoke.mockRejectedValueOnce(new Error("copy failed"));
 
-    await expect(copyToClipboard(mockItem())).resolves.toBeUndefined();
+    await expect(copyToClipboard(mockItem())).resolves.toBe(false);
 
     expect(consoleSpy).toHaveBeenCalledWith("Failed to paste item:", expect.any(Error));
     consoleSpy.mockRestore();
@@ -312,5 +321,47 @@ describe("pasteAsPlainText", () => {
     await pasteAsPlainText(mockItem());
 
     expect(mockedInvoke).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("file actions", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    useToastStore.setState({ message: "", visible: false });
+    vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+
+  it("explains a lost source file instead of failing silently", async () => {
+    mockedInvoke.mockRejectedValueOnce("source_missing");
+    await expect(pasteItem(mockItem({ content_type: "file" }))).resolves.toBe(false);
+    expect(useToastStore.getState()).toMatchObject({
+      visible: true,
+      message: "The source file is gone",
+    });
+  });
+
+  it("names the action that failed for any other reason", async () => {
+    mockedInvoke.mockRejectedValueOnce("no application");
+    await openFile(mockItem());
+    expect(useToastStore.getState().message).toBe("Could not open the file");
+    mockedInvoke.mockRejectedValueOnce("busy");
+    await copyToClipboard(mockItem());
+    expect(useToastStore.getState().message).toBe("Copy failed");
+  });
+
+  it("copies every path in full, not the shortened list text", async () => {
+    mockedInvoke.mockImplementation((command) =>
+      Promise.resolve(command === "get_item_detail" ? { plain_text: "/a.txt\n/b.txt" } : null),
+    );
+    await expect(copyFilePath(mockItem({ plain_text: "/a.t" }))).resolves.toBe(true);
+    expect(mockedInvoke).toHaveBeenCalledWith("copy_text_to_clipboard", {
+      text: "/a.txt\n/b.txt",
+    });
+  });
+
+  it("pastes the thumbnail by id", async () => {
+    mockedInvoke.mockResolvedValue(null);
+    await pasteThumbnail(mockItem({ id: "lost" }));
+    expect(mockedInvoke).toHaveBeenCalledWith("paste_thumbnail", { id: "lost" });
   });
 });

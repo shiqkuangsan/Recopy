@@ -1,5 +1,19 @@
 export type ContentType = "plain_text" | "rich_text" | "image" | "file" | "link";
 
+/** What a file is, decided by the backend (clipboard::file_kind). */
+export type FileKind =
+  | "image"
+  | "video"
+  | "audio"
+  | "pdf"
+  | "document"
+  | "archive"
+  | "text"
+  | "folder"
+  | "app"
+  | "multiple"
+  | "other";
+
 export interface ClipboardItem {
   id: string;
   note_title?: string;
@@ -17,6 +31,37 @@ export interface ClipboardItem {
   is_favorited: boolean;
   created_at: string;
   updated_at: string;
+  /** Empty for anything but files, and for old files until the backend classified them. */
+  file_kind?: FileKind | "";
+  file_count?: number;
+}
+
+export interface FileStatus {
+  total: number;
+  missing: number;
+  has_thumbnail: boolean;
+}
+
+export type PreviewMode =
+  "image" | "video" | "audio" | "pdf" | "page" | "text" | "markdown" | "table" | "list" | "info";
+
+export interface PreviewEntry {
+  name: string;
+  kind: FileKind;
+  /** Null for folders. */
+  size: number | null;
+  missing: boolean;
+}
+
+export interface FilePreview {
+  mode: PreviewMode;
+  kind: FileKind;
+  /** Where the content can be read, which may be a copy kept by Recopy. */
+  path?: string;
+  missing: boolean;
+  text?: { content: string; truncated: boolean; encoding: string };
+  /** `total` is null when the listing stopped early. */
+  entries?: { items: PreviewEntry[]; total: number | null };
 }
 
 export interface ItemDetail {
@@ -29,6 +74,9 @@ export interface ItemDetail {
   file_path?: string;
   file_name?: string;
   content_size: number;
+  file?: FilePreview;
+  /** Grows each time a file is opened, since the file may have changed. 0 for the rest. */
+  revision?: number;
 }
 
 export interface PreviewResponse {
@@ -38,12 +86,6 @@ export interface PreviewResponse {
   note_title?: string | null;
   /** False while the preview is hidden: the page parks polling until woken. */
   active?: boolean;
-}
-
-export interface FilePreviewData {
-  content: string;
-  truncated: boolean;
-  total_lines: number;
 }
 
 export type ViewMode = "history" | "pins";

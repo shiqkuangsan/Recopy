@@ -21,7 +21,7 @@ Object.defineProperty(window, "matchMedia", {
 
 vi.mock("../../lib/paste", () => ({
   pasteItem: vi.fn(),
-  copyToClipboard: vi.fn(() => Promise.resolve()),
+  copyToClipboard: vi.fn(() => Promise.resolve(true)),
   copyTextToClipboard: vi.fn(() => Promise.resolve()),
 }));
 

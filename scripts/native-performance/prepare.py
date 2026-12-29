@@ -145,7 +145,7 @@ async fn native_perf_insert(app: tauri::AppHandle, marker: String) -> Result<Str
     let item = db::models::NewClipboardItem {
         content_type: ContentType::PlainText, plain_text: marker.clone(), rich_content: None, thumbnail: None,
         image_path: None, file_path: None, file_name: None, source_app: String::new(), source_app_name: String::new(),
-        content_size: marker.len() as i64, content_hash: marker,
+        content_size: marker.len() as i64, content_hash: marker, extras: Default::default(),
     };
     // Timestamps have one-second resolution; keep every marker strictly newest.
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;

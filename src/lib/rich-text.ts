@@ -8,6 +8,8 @@ const ALLOWED_TAGS = [
   "u",
   "strong",
   "em",
+  "del",
+  "hr",
   "span",
   "div",
   "ul",

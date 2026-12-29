@@ -52,7 +52,12 @@
     "favorite": "Favorite",
     "unfavorite": "Unfavorite",
     "delete": "Delete",
-    "openInBrowser": "Open in Browser"
+    "openInBrowser": "Open in Browser",
+    "open": "Open",
+    "revealFinder": "Show in Finder",
+    "revealExplorer": "Show in File Explorer",
+    "copyPath": "Copy Path",
+    "pasteThumbnail": "Paste Thumbnail"
   },
   "card": {
     "text": "Text",
@@ -61,7 +66,10 @@
     "file": "File",
     "link": "Link",
     "unknownFile": "Unknown file",
-    "clipboardImage": "Clipboard image"
+    "clipboardImage": "Clipboard image",
+    "fileCount": "{{count}} files",
+    "sourceMissing": "Source file is gone",
+    "partlyMissing": "{{missing}} missing"
   },
   "settings": {
     "title": "Settings",
@@ -148,7 +156,7 @@
       "maxItems": "Max Items",
       "maxItemsDesc": "Maximum number of items to keep",
       "maxSize": "Max Item Size",
-      "maxSizeDesc": "Maximum size per clipboard entry (MB)",
+      "maxSizeDesc": "Limit for what Recopy stores itself: text, images and copies of temporary files (MB). Other files are only referenced, whatever their size",
       "clear": "Clear History",
       "clearDesc": "Delete all items except favorites",
       "confirmClear": "Confirm Clear",
@@ -162,7 +170,7 @@
       "title": "Privacy",
       "accessibility": "Accessibility Permission (macOS)",
       "accessibilityDesc": "Recopy needs Accessibility permission to simulate paste (Cmd+V) after selecting a clipboard item. Without this permission, items will be copied to clipboard but won't be auto-pasted.",
-      "accessibilityPath": "System Settings \u2192 Privacy & Security \u2192 Accessibility \u2192 Enable Recopy",
+      "accessibilityPath": "System Settings → Privacy & Security → Accessibility → Enable Recopy",
       "dataStorage": "Data Storage",
       "dataStorageDesc": "Clipboard data and recent searches are stored only on this device. There is no cloud sync and no network requests are made (except for automatic update checks). When you delete an item, its associated local files are also removed.",
       "exclusionList": "App Exclusion List",
@@ -218,5 +226,32 @@
     "thisWeek": "This Week",
     "thisMonth": "This Month",
     "earlier": "Earlier"
+  },
+  "fileKind": {
+    "image": "Image File",
+    "video": "Video",
+    "audio": "Audio",
+    "pdf": "PDF",
+    "document": "Document",
+    "archive": "Archive",
+    "text": "Text File",
+    "folder": "Folder",
+    "app": "App",
+    "other": "File"
+  },
+  "toast": {
+    "sourceMissing": "The source file is gone",
+    "pasteFailed": "Paste failed",
+    "copyFailed": "Copy failed",
+    "openFailed": "Could not open the file"
+  },
+  "preview": {
+    "loading": "Loading...",
+    "imageUnavailable": "Image not available",
+    "truncated": "Only the beginning is shown",
+    "moreEntries": "{{count}} more",
+    "moreUnknown": "More items not listed",
+    "emptyFolder": "Empty folder",
+    "items": "{{count}} items"
   }
 }

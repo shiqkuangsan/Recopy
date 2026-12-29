@@ -519,6 +519,17 @@ pub async fn get_thumbnail(pool: &SqlitePool, id: &str) -> Result<Option<Vec<u8>
     Ok(row.0)
 }
 
+/// Whether a thumbnail is stored, without reading it.
+pub async fn has_thumbnail(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM item_thumbnails WHERE item_id = ?1)
+             OR EXISTS(SELECT 1 FROM clipboard_items WHERE id = ?1 AND thumbnail IS NOT NULL)",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+}
+
 /// Store the thumbnail of an existing clipboard item; a deleted item is a no-op.
 pub async fn update_thumbnail(
     pool: &SqlitePool,

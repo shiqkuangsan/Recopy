@@ -286,6 +286,11 @@ export const useClipboardStore = create<ClipboardState>((set, get) => {
       loadedScopeKey === currentScopeKey()
     );
   };
+  /** The image filter also lists image files, like the backend's. */
+  const matchesFilter = (item: ClipboardItem, filter: FilterType) =>
+    filter === "all" ||
+    filter === item.content_type ||
+    (filter === "image" && item.content_type === "file" && item.file_kind === "image");
   /** Place the row where `ORDER BY updated_at DESC, id DESC` would; null removes it. */
   const mergeItem = (id: string, item: ClipboardItem | null) => {
     const selectionSnapshot = takeSelectionSnapshot();
@@ -293,7 +298,7 @@ export const useClipboardStore = create<ClipboardState>((set, get) => {
       const rest = state.items.filter((existing) => existing.id !== id);
       let items = rest;
       let hasMore = state.hasMore;
-      if (item && (state.filterType === "all" || state.filterType === item.content_type)) {
+      if (item && matchesFilter(item, state.filterType)) {
         const index = rest.findIndex(
           (other) =>
             other.updated_at < item.updated_at ||
