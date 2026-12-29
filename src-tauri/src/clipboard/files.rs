@@ -275,9 +275,16 @@ fn copy_bounded(from: &Path, to: &Path, budget: &mut u64) -> std::io::Result<Vec
 /// A file locked in Finder yields a locked copy, which nobody could delete again.
 #[cfg(target_os = "macos")]
 fn unlock(path: &Path) -> std::io::Result<()> {
+    use std::os::macos::fs::MetadataExt;
     use std::os::unix::ffi::OsStrExt;
+    let flags = std::fs::metadata(path)?.st_flags();
+    // Only these: clearing UF_COMPRESSED would empty the file.
+    let unlocked = flags & !(libc::UF_IMMUTABLE | libc::UF_APPEND);
+    if unlocked == flags {
+        return Ok(());
+    }
     let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
-    match unsafe { libc::chflags(path.as_ptr(), 0) } {
+    match unsafe { libc::chflags(path.as_ptr(), unlocked) } {
         0 => Ok(()),
         _ => Err(std::io::Error::last_os_error()),
     }
@@ -512,6 +519,46 @@ mod tests {
         lock("uchg");
         let files = dirs.files(&[&cached], 1 << 20);
         lock("nouchg");
+        std::fs::remove_dir_all(files.snapshot_dir.unwrap()).unwrap();
+    }
+
+    /// Clearing every flag of a file the system stores compressed would empty it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_copy_of_a_compressed_locked_file_keeps_its_content() {
+        use std::os::macos::fs::MetadataExt;
+        let dirs = Dirs::new();
+        let text = "the same line again\n".repeat(2000);
+        let cached = dirs.file("Library/Caches/ime/packed.txt", b"");
+        let run = |command: &str, args: &[&str]| {
+            let status = std::process::Command::new(command).args(args).status();
+            assert!(status.unwrap().success());
+        };
+        // The way the system stores it: no data, the zlib stream in an attribute, a flag.
+        let mut packed = b"fpmc\x03\0\0\0".to_vec();
+        packed.extend((text.len() as u64).to_le_bytes());
+        let mut encoder = flate2::write::ZlibEncoder::new(packed, flate2::Compression::best());
+        std::io::Write::write_all(&mut encoder, text.as_bytes()).unwrap();
+        let packed = encoder.finish().unwrap();
+        let hex: String = packed.iter().map(|byte| format!("{byte:02x}")).collect();
+        run(
+            "/usr/bin/xattr",
+            &["-wx", "com.apple.decmpfs", &hex, &cached],
+        );
+        let path = std::ffi::CString::new(cached.as_str()).unwrap();
+        assert_eq!(
+            unsafe { libc::chflags(path.as_ptr(), libc::UF_COMPRESSED) },
+            0
+        );
+        let flags = std::fs::metadata(&cached).unwrap().st_flags();
+        assert_ne!(flags & libc::UF_COMPRESSED, 0);
+        assert!(std::fs::read(&cached).unwrap() == text.as_bytes());
+        run("/usr/bin/chflags", &["uchg", &cached]);
+        let files = dirs.files(&[&cached], 1 << 20);
+        run("/usr/bin/chflags", &["nouchg", &cached]);
+        let copy = resolve(&location(&files))[0].available.clone().unwrap();
+        assert_ne!(copy, Path::new(&cached));
+        assert!(std::fs::read(copy).unwrap() == text.as_bytes());
         std::fs::remove_dir_all(files.snapshot_dir.unwrap()).unwrap();
     }
 
