@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { emitTo } from "@tauri-apps/api/event";
+import { forgetThumbnails } from "../hooks/useThumbnail";
 import { useSettingsStore } from "../stores/settings-store";
 import type { ItemDetail, PreviewResponse } from "../lib/types";
 import { createPreviewPoller } from "../lib/preview-poller";
@@ -78,6 +79,8 @@ export function PreviewPage() {
           // not let anyone delete it. It is sent again when the preview reopens.
           lastRef.current = { id: null, revision: 0 };
           setDetail(null);
+          // A file may be edited and copied again before the next opening.
+          forgetThumbnails();
         } else if (resp.note_title != null) {
           setDetail((previous) =>
             previous && previous.note_title !== resp.note_title

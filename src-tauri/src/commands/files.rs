@@ -64,17 +64,33 @@ async fn location(pool: &SqlitePool, id: &str) -> Result<FileLocation, String> {
 
 /// The thumbnail of an item, drawn now if it has none yet. None if it cannot have one.
 pub async fn ensure_thumbnail(pool: &SqlitePool, id: &str) -> Result<Option<Vec<u8>>, String> {
-    let stored = || async {
-        queries::get_thumbnail(pool, id)
-            .await
-            .map_err(|e| e.to_string())
-    };
-    if let Some(bytes) = stored().await? {
-        return Ok(Some(bytes));
+    let stored = queries::get_thumbnail(pool, id)
+        .await
+        .map_err(|e| e.to_string())?;
+    if stored.is_some() {
+        return Ok(stored);
     }
     if WITHOUT_THUMBNAIL.lock().unwrap().contains(id) {
         return Ok(None);
     }
+    draw_thumbnail(pool, id, false).await
+}
+
+/// Draw an item's thumbnail again, since its file may have been edited in place. A file
+/// that cannot be drawn now keeps the old one. Returns whether the picture changed.
+pub async fn redraw_thumbnail(pool: &SqlitePool, id: &str) -> Result<bool, String> {
+    let before = queries::get_thumbnail(pool, id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let drawn = draw_thumbnail(pool, id, true).await?;
+    Ok(drawn.is_some() && drawn != before)
+}
+
+async fn draw_thumbnail(
+    pool: &SqlitePool,
+    id: &str,
+    replace: bool,
+) -> Result<Option<Vec<u8>>, String> {
     let location = location(pool, id).await?;
     let drawable = match location.content_type.as_str() {
         "image" => true,
@@ -90,7 +106,11 @@ pub async fn ensure_thumbnail(pool: &SqlitePool, id: &str) -> Result<Option<Vec<
     };
     let permit = PICTURE_SLOTS.acquire().await.map_err(|e| e.to_string())?;
     // The capture or another card may have drawn it while this one was waiting.
-    if let Some(bytes) = stored().await? {
+    if !replace
+        && let Some(bytes) = queries::get_thumbnail(pool, id)
+            .await
+            .map_err(|e| e.to_string())?
+    {
         return Ok(Some(bytes));
     }
     let drawn = tokio::task::spawn_blocking(move || {
@@ -349,8 +369,16 @@ mod tests {
         image::RgbImage::new(800, 400).save(&path).unwrap();
         let id = file_item(&pool, &path, FileKind::Image).await;
 
+        let first = ensure_thumbnail(&pool, &id).await.unwrap().unwrap();
+        assert!(!redraw_thumbnail(&pool, &id).await.unwrap());
+        image::RgbImage::from_pixel(800, 400, image::Rgb([255, 0, 0]))
+            .save(&path)
+            .unwrap();
+        assert!(redraw_thumbnail(&pool, &id).await.unwrap());
         let drawn = ensure_thumbnail(&pool, &id).await.unwrap().unwrap();
+        assert_ne!(drawn, first);
         std::fs::remove_file(&path).unwrap();
+        assert!(!redraw_thumbnail(&pool, &id).await.unwrap());
         assert_eq!(
             queries::get_thumbnail(&pool, &id).await.unwrap(),
             Some(drawn)

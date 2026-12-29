@@ -1071,7 +1071,28 @@ pub async fn process_clipboard_change(
         .files
         .as_ref()
         .and_then(|files| files.snapshot_dir.clone());
+    let is_drawn_reference = captured
+        .files
+        .as_ref()
+        .is_some_and(|files| files.snapshot_dir.is_none() && files.kind.has_thumbnail());
     let result = store_captured(app, captured).await;
+    // A reference is recognized by its path, so the file may look different by now.
+    if is_drawn_reference && let Ok(Some((id, false))) = &result {
+        let (app, id) = (app.clone(), id.clone());
+        tauri::async_runtime::spawn(async move {
+            let pool = app.state::<DbPool>().0.clone();
+            match file_cmd::redraw_thumbnail(&pool, &id).await {
+                Ok(true) => {
+                    let _ = app.emit(
+                        "clipboard-changed",
+                        serde_json::json!({ "id": id, "redrawn": true }),
+                    );
+                }
+                Ok(false) => {}
+                Err(e) => log::warn!("Failed to redraw thumbnail: {}", e),
+            }
+        });
+    }
     // A copy made for this capture belongs to nobody unless a new item took it. After an
     // error that is not certain; the cleanup at the next start decides.
     if let Some(dir) = snapshot
