@@ -40,7 +40,7 @@ function FavoriteNoteHint({ prompt }: { prompt: NoteTarget }) {
   return (
     <div
       role="status"
-      className="fixed bottom-3 left-1/2 z-40 flex max-w-[calc(100vw-24px)] -translate-x-1/2 items-center gap-2 rounded-lg border bg-popover px-3 py-2 text-sm text-popover-foreground shadow-md"
+      className="fixed bottom-3 left-1/2 z-40 flex max-w-[calc(100vw-24px)] -translate-x-1/2 items-center gap-2 rounded-lg glass:rounded-popover border material-popover bg-popover px-3 py-2 text-sm text-popover-foreground shadow-md"
       onMouseEnter={() => setPromptHeld(true)}
       onMouseLeave={() => setPromptHeld(false)}
       onFocus={() => setPromptHeld(true)}

@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, NSObjectProtocol, ProtocolObject};
 use objc2::{ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
-use objc2_app_kit::{NSPanel, NSResponder, NSView, NSWindow, NSWindowDelegate};
+use objc2_app_kit::{NSMenu, NSPanel, NSResponder, NSView, NSWindow, NSWindowDelegate};
 use objc2_foundation::{NSNotification, NSObject};
 use tauri::Manager;
 
@@ -269,6 +269,38 @@ impl PanelHandle {
         if !self.is_visible() {
             self.set_alpha(0.0);
         }
+    }
+
+    /// Clip the content to rounded corners. The glass view paints slightly outside its
+    /// own corner radius and the window shadow follows that outline, which leaves a
+    /// dark hairline outside each corner.
+    pub fn clip_corners(&self, radius: f64) {
+        let Some(view) = self.ns_panel.contentView() else {
+            return;
+        };
+        view.setWantsLayer(true);
+        unsafe {
+            let layer: Option<Retained<AnyObject>> = msg_send![&*view, layer];
+            if let Some(layer) = layer {
+                let _: () = msg_send![&*layer, setCornerRadius: radius];
+                let _: () = msg_send![&*layer, setMasksToBounds: true];
+            }
+        }
+    }
+
+    /// Pop `menu` up at the pointer, in this panel's appearance (the app theme may
+    /// differ from the system's). Blocks until the menu closes.
+    pub fn pop_up_menu(&self, menu: &NSMenu) {
+        let Some(view) = self.ns_panel.contentView() else {
+            return;
+        };
+        unsafe {
+            let appearance: Retained<AnyObject> = msg_send![&*self.ns_panel, effectiveAppearance];
+            let _: () = msg_send![menu, setAppearance: &*appearance];
+        }
+        let pointer =
+            view.convertPoint_fromView(self.ns_panel.mouseLocationOutsideOfEventStream(), None);
+        menu.popUpMenuPositioningItem_atLocation_inView(None, pointer, Some(&view));
     }
 
     #[allow(dead_code)]

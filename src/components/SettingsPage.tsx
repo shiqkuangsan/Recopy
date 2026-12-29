@@ -60,18 +60,20 @@ export function SettingsPage() {
   ];
 
   return (
-    <div className="h-screen flex bg-background text-foreground font-sans select-none">
-      {/* Sidebar */}
-      <div className="w-44 p-3 flex flex-col gap-0.5 shrink-0 border-r border-border/30">
+    <div className="h-screen flex bg-background glass:bg-transparent text-foreground font-sans select-none">
+      {/* Sidebar. On macOS 26+ it is transparent over the native sidebar material and
+          starts below the traffic lights. */}
+      <div className="settings-sidebar w-44 p-3 flex flex-col gap-0.5 shrink-0 border-r border-border/30 glass:w-[200px] glass:px-2.5 glass:pt-[70px] glass:border-separator">
         {tabs.map((tab) => (
           <Button
             key={tab.id}
             variant="ghost"
             onClick={() => setActiveTab(tab.id)}
-            className={`w-full justify-start gap-2 ${
+            aria-current={activeTab === tab.id ? "page" : undefined}
+            className={`w-full justify-start gap-2 rounded-item! glass:h-8 glass:px-2.5 ${
               activeTab === tab.id
                 ? "bg-overlay text-foreground"
-                : "text-muted-foreground hover:text-foreground hover:bg-overlay-hover"
+                : "text-muted-foreground hover:text-foreground hover:bg-overlay-hover glass:text-foreground glass:hover:bg-transparent"
             }`}
           >
             {tab.icon}
@@ -81,22 +83,27 @@ export function SettingsPage() {
       </div>
 
       {/* Content */}
-      <div className="flex-1 p-6 overflow-y-auto">
-        {activeTab === "general" && (
-          <GeneralSettings settings={settings} updateSetting={updateSetting} />
-        )}
-        {activeTab === "shortcuts" && (
-          <ShortcutsSettings settings={settings} updateSetting={updateSetting} />
-        )}
-        {activeTab === "history" && (
-          <HistorySettings
-            settings={settings}
-            updateSetting={updateSetting}
-            clearHistory={clearHistory}
-          />
-        )}
-        {activeTab === "privacy" && <PrivacySettings />}
-        {activeTab === "about" && <AboutSettings />}
+      <div className="settings-content relative flex-1 min-w-0 flex flex-col">
+        <h1 className="settings-titlebar hidden glass:flex">
+          {t(tabs.find((tab) => tab.id === activeTab)!.i18nKey)}
+        </h1>
+        <div className="flex-1 min-h-0 p-6 overflow-y-auto glass:overflow-y-scroll glass:pl-5 glass:pr-2 glass:pt-[82px]">
+          {activeTab === "general" && (
+            <GeneralSettings settings={settings} updateSetting={updateSetting} />
+          )}
+          {activeTab === "shortcuts" && (
+            <ShortcutsSettings settings={settings} updateSetting={updateSetting} />
+          )}
+          {activeTab === "history" && (
+            <HistorySettings
+              settings={settings}
+              updateSetting={updateSetting}
+              clearHistory={clearHistory}
+            />
+          )}
+          {activeTab === "privacy" && <PrivacySettings />}
+          {activeTab === "about" && <AboutSettings />}
+        </div>
       </div>
     </div>
   );
@@ -114,162 +121,170 @@ function GeneralSettings({
   return (
     <div className="space-y-1">
       <SectionTitle>{t("settings.general.title")}</SectionTitle>
-
-      <SettingRow label={t("settings.general.theme")} description={t("settings.general.themeDesc")}>
-        <SegmentedControl
-          value={settings.theme}
-          options={[
-            { value: "dark", icon: <Moon size={13} />, label: t("settings.general.dark") },
-            { value: "light", icon: <Sun size={13} />, label: t("settings.general.light") },
-            { value: "system", icon: <Monitor size={13} />, label: t("settings.general.system") },
-          ]}
-          onChange={(v) => updateSetting("theme", v)}
-        />
-      </SettingRow>
-
-      {platform() === "macos" && (
+      <SettingGroup>
         <SettingRow
-          label={t("settings.general.vibrancy")}
-          description={t("settings.general.vibrancyDesc")}
+          label={t("settings.general.theme")}
+          description={t("settings.general.themeDesc")}
         >
-          <Switch
-            checked={settings.vibrancy !== "false"}
-            onCheckedChange={(v) => updateSetting("vibrancy", v ? "true" : "false")}
+          <SegmentedControl
+            value={settings.theme}
+            options={[
+              { value: "dark", icon: <Moon size={13} />, label: t("settings.general.dark") },
+              { value: "light", icon: <Sun size={13} />, label: t("settings.general.light") },
+              { value: "system", icon: <Monitor size={13} />, label: t("settings.general.system") },
+            ]}
+            onChange={(v) => updateSetting("theme", v)}
           />
         </SettingRow>
-      )}
 
-      <SettingRow
-        label={t("settings.general.language")}
-        description={t("settings.general.languageDesc")}
-      >
-        <SegmentedControl
-          value={settings.language}
-          options={[
-            { value: "en", icon: <Globe size={13} />, label: "English" },
-            { value: "zh", icon: <Globe size={13} />, label: "中文" },
-            { value: "system", icon: <Globe size={13} />, label: t("settings.general.system") },
-          ]}
-          onChange={(v) => updateSetting("language", v)}
-        />
-      </SettingRow>
+        {platform() === "macos" && (
+          <SettingRow
+            label={t("settings.general.vibrancy")}
+            description={t("settings.general.vibrancyDesc")}
+          >
+            <Switch
+              checked={settings.vibrancy !== "false"}
+              onCheckedChange={(v) => updateSetting("vibrancy", v ? "true" : "false")}
+            />
+          </SettingRow>
+        )}
 
-      <SettingRow
-        label={t("settings.general.autoStart")}
-        description={t("settings.general.autoStartDesc")}
-      >
-        <Switch
-          checked={settings.auto_start === "true"}
-          onCheckedChange={(v) => updateSetting("auto_start", v ? "true" : "false")}
-        />
-      </SettingRow>
-
-      <SettingRow
-        label={t("settings.general.closeOnBlur")}
-        description={t("settings.general.closeOnBlurDesc")}
-      >
-        <Switch
-          checked={settings.close_on_blur === "true"}
-          onCheckedChange={(v) => updateSetting("close_on_blur", v ? "true" : "false")}
-        />
-      </SettingRow>
-
-      {platform() === "macos" && (
         <SettingRow
-          label={t("settings.general.showTrayIcon")}
-          description={t("settings.general.showTrayIconDesc")}
+          label={t("settings.general.language")}
+          description={t("settings.general.languageDesc")}
         >
-          <Switch
-            checked={settings.show_tray_icon !== "false"}
-            onCheckedChange={(v) => {
-              if (!v && !settings.shortcut) {
-                alert(t("settings.general.trayIconRequiresShortcut"));
-                return;
-              }
-              updateSetting("show_tray_icon", v ? "true" : "false");
-            }}
+          <SegmentedControl
+            value={settings.language}
+            options={[
+              { value: "en", icon: <Globe size={13} />, label: "English" },
+              { value: "zh", icon: <Globe size={13} />, label: "中文" },
+              { value: "system", icon: <Globe size={13} />, label: t("settings.general.system") },
+            ]}
+            onChange={(v) => updateSetting("language", v)}
           />
         </SettingRow>
-      )}
 
-      <SettingRow
-        label={t("settings.general.panelPosition")}
-        description={t("settings.general.panelPositionDesc")}
-      >
-        <SegmentedControl
-          value={settings.panel_position}
-          options={[
-            {
-              value: "bottom",
-              icon: <PanelBottom size={13} />,
-              label: t("settings.general.posBottom"),
-            },
-            { value: "top", icon: <PanelTop size={13} />, label: t("settings.general.posTop") },
-            { value: "left", icon: <PanelLeft size={13} />, label: t("settings.general.posLeft") },
-            {
-              value: "right",
-              icon: <PanelRight size={13} />,
-              label: t("settings.general.posRight"),
-            },
-          ]}
-          onChange={(v) => updateSetting("panel_position", v)}
-        />
-      </SettingRow>
-
-      <SettingRow
-        label={t("settings.general.panelOpenSelection")}
-        description={t("settings.general.panelOpenSelectionDesc")}
-      >
-        <SegmentedControl
-          value={settings.panel_open_selection}
-          options={[
-            {
-              value: "preserve",
-              icon: <RotateCcw size={13} />,
-              label: t("settings.general.openSelectionPreserve"),
-            },
-            {
-              value: "latest",
-              icon: <Clock size={13} />,
-              label: t("settings.general.openSelectionLatest"),
-            },
-          ]}
-          onChange={(v) => updateSetting("panel_open_selection", v)}
-        />
-      </SettingRow>
-
-      <SettingRow
-        label={t("settings.general.clearSearchAfterUse")}
-        description={t("settings.general.clearSearchAfterUseDesc")}
-      >
-        <Switch
-          aria-label={t("settings.general.clearSearchAfterUse")}
-          checked={settings.clear_search_after_use === "true"}
-          onCheckedChange={(checked) => updateSetting("clear_search_after_use", String(checked))}
-        />
-      </SettingRow>
-      <SettingRow
-        label={t("settings.general.searchHistoryEnabled")}
-        description={t("settings.general.searchHistoryEnabledDesc")}
-      >
-        <Switch
-          aria-label={t("settings.general.searchHistoryEnabled")}
-          checked={settings.search_history_enabled === "true"}
-          onCheckedChange={(checked) => updateSetting("search_history_enabled", String(checked))}
-        />
-      </SettingRow>
-
-      {(settings.panel_position === "top" || settings.panel_position === "bottom") && (
         <SettingRow
-          label={t("settings.general.flatModeTB")}
-          description={t("settings.general.flatModeTBDesc")}
+          label={t("settings.general.autoStart")}
+          description={t("settings.general.autoStartDesc")}
         >
           <Switch
-            checked={settings.flat_mode_tb === "true"}
-            onCheckedChange={(v) => updateSetting("flat_mode_tb", v ? "true" : "false")}
+            checked={settings.auto_start === "true"}
+            onCheckedChange={(v) => updateSetting("auto_start", v ? "true" : "false")}
           />
         </SettingRow>
-      )}
+
+        <SettingRow
+          label={t("settings.general.closeOnBlur")}
+          description={t("settings.general.closeOnBlurDesc")}
+        >
+          <Switch
+            checked={settings.close_on_blur === "true"}
+            onCheckedChange={(v) => updateSetting("close_on_blur", v ? "true" : "false")}
+          />
+        </SettingRow>
+
+        {platform() === "macos" && (
+          <SettingRow
+            label={t("settings.general.showTrayIcon")}
+            description={t("settings.general.showTrayIconDesc")}
+          >
+            <Switch
+              checked={settings.show_tray_icon !== "false"}
+              onCheckedChange={(v) => {
+                if (!v && !settings.shortcut) {
+                  alert(t("settings.general.trayIconRequiresShortcut"));
+                  return;
+                }
+                updateSetting("show_tray_icon", v ? "true" : "false");
+              }}
+            />
+          </SettingRow>
+        )}
+
+        <SettingRow
+          label={t("settings.general.panelPosition")}
+          description={t("settings.general.panelPositionDesc")}
+        >
+          <SegmentedControl
+            value={settings.panel_position}
+            options={[
+              {
+                value: "bottom",
+                icon: <PanelBottom size={13} />,
+                label: t("settings.general.posBottom"),
+              },
+              { value: "top", icon: <PanelTop size={13} />, label: t("settings.general.posTop") },
+              {
+                value: "left",
+                icon: <PanelLeft size={13} />,
+                label: t("settings.general.posLeft"),
+              },
+              {
+                value: "right",
+                icon: <PanelRight size={13} />,
+                label: t("settings.general.posRight"),
+              },
+            ]}
+            onChange={(v) => updateSetting("panel_position", v)}
+          />
+        </SettingRow>
+
+        <SettingRow
+          label={t("settings.general.panelOpenSelection")}
+          description={t("settings.general.panelOpenSelectionDesc")}
+        >
+          <SegmentedControl
+            value={settings.panel_open_selection}
+            options={[
+              {
+                value: "preserve",
+                icon: <RotateCcw size={13} />,
+                label: t("settings.general.openSelectionPreserve"),
+              },
+              {
+                value: "latest",
+                icon: <Clock size={13} />,
+                label: t("settings.general.openSelectionLatest"),
+              },
+            ]}
+            onChange={(v) => updateSetting("panel_open_selection", v)}
+          />
+        </SettingRow>
+
+        <SettingRow
+          label={t("settings.general.clearSearchAfterUse")}
+          description={t("settings.general.clearSearchAfterUseDesc")}
+        >
+          <Switch
+            aria-label={t("settings.general.clearSearchAfterUse")}
+            checked={settings.clear_search_after_use === "true"}
+            onCheckedChange={(checked) => updateSetting("clear_search_after_use", String(checked))}
+          />
+        </SettingRow>
+        <SettingRow
+          label={t("settings.general.searchHistoryEnabled")}
+          description={t("settings.general.searchHistoryEnabledDesc")}
+        >
+          <Switch
+            aria-label={t("settings.general.searchHistoryEnabled")}
+            checked={settings.search_history_enabled === "true"}
+            onCheckedChange={(checked) => updateSetting("search_history_enabled", String(checked))}
+          />
+        </SettingRow>
+
+        {(settings.panel_position === "top" || settings.panel_position === "bottom") && (
+          <SettingRow
+            label={t("settings.general.flatModeTB")}
+            description={t("settings.general.flatModeTBDesc")}
+          >
+            <Switch
+              checked={settings.flat_mode_tb === "true"}
+              onCheckedChange={(v) => updateSetting("flat_mode_tb", v ? "true" : "false")}
+            />
+          </SettingRow>
+        )}
+      </SettingGroup>
     </div>
   );
 }
@@ -324,15 +339,17 @@ function ShortcutsSettings({
     <div className="space-y-5">
       <SectionTitle>{t("settings.shortcuts.title")}</SectionTitle>
 
-      <SettingRow
-        label={t("settings.shortcuts.globalShortcut")}
-        description={t("settings.shortcuts.globalShortcutDesc")}
-      >
-        <ShortcutRecorder
-          value={settings.shortcut}
-          onChange={(v) => updateSetting("shortcut", v)}
-        />
-      </SettingRow>
+      <SettingGroup>
+        <SettingRow
+          label={t("settings.shortcuts.globalShortcut")}
+          description={t("settings.shortcuts.globalShortcutDesc")}
+        >
+          <ShortcutRecorder
+            value={settings.shortcut}
+            onChange={(v) => updateSetting("shortcut", v)}
+          />
+        </SettingRow>
+      </SettingGroup>
 
       <div className="space-y-3">
         {shortcutGroups.map((group) => (
@@ -392,111 +409,117 @@ function HistorySettings({
   return (
     <div className="space-y-1">
       <SectionTitle>{t("settings.history.title")}</SectionTitle>
+      <SettingGroup>
+        <SettingRow
+          label={t("settings.history.retention")}
+          description={t("settings.history.retentionDesc")}
+        >
+          <div className="relative">
+            <select
+              value={settings.retention_policy}
+              onChange={(e) => updateSetting("retention_policy", e.target.value)}
+              className="appearance-none bg-input/60 text-foreground border border-border/50 rounded-lg glass:rounded-full pl-3 pr-7 py-1.5 text-sm cursor-pointer focus:outline-none focus:ring-1 focus:ring-ring hover:border-muted-foreground/40 transition-colors"
+            >
+              <option value="unlimited">{t("settings.history.unlimited")}</option>
+              <option value="days">{t("settings.history.keepDays")}</option>
+              <option value="count">{t("settings.history.keepCount")}</option>
+            </select>
+            <ChevronDown
+              size={13}
+              className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground pointer-events-none"
+            />
+          </div>
+        </SettingRow>
 
-      <SettingRow
-        label={t("settings.history.retention")}
-        description={t("settings.history.retentionDesc")}
-      >
-        <div className="relative">
-          <select
-            value={settings.retention_policy}
-            onChange={(e) => updateSetting("retention_policy", e.target.value)}
-            className="appearance-none bg-input/60 text-foreground border border-border/50 rounded-lg pl-3 pr-7 py-1.5 text-sm cursor-pointer focus:outline-none focus:ring-1 focus:ring-ring hover:border-muted-foreground/40 transition-colors"
+        {settings.retention_policy === "days" && (
+          <SettingRow
+            label={t("settings.history.retentionDays")}
+            description={t("settings.history.retentionDaysDesc")}
           >
-            <option value="unlimited">{t("settings.history.unlimited")}</option>
-            <option value="days">{t("settings.history.keepDays")}</option>
-            <option value="count">{t("settings.history.keepCount")}</option>
-          </select>
-          <ChevronDown
-            size={13}
-            className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground pointer-events-none"
-          />
-        </div>
-      </SettingRow>
+            <input
+              type="number"
+              min="1"
+              max="365"
+              value={settings.retention_days}
+              onChange={(e) => updateSetting("retention_days", e.target.value)}
+              className="bg-input/60 text-foreground border border-border/50 rounded-lg glass:rounded-full px-3 py-1.5 text-sm w-20 focus:outline-none focus:ring-1 focus:ring-ring"
+            />
+          </SettingRow>
+        )}
 
-      {settings.retention_policy === "days" && (
+        {settings.retention_policy === "count" && (
+          <SettingRow
+            label={t("settings.history.maxItems")}
+            description={t("settings.history.maxItemsDesc")}
+          >
+            <input
+              type="number"
+              min="10"
+              max="100000"
+              value={settings.retention_count}
+              onChange={(e) => updateSetting("retention_count", e.target.value)}
+              className="bg-input/60 text-foreground border border-border/50 rounded-lg glass:rounded-full px-3 py-1.5 text-sm w-24 focus:outline-none focus:ring-1 focus:ring-ring"
+            />
+          </SettingRow>
+        )}
+
+        {settings.retention_policy !== "unlimited" && (
+          <p className="text-xs text-muted-foreground/70 glass:py-2">
+            {t("settings.history.retentionHint")}
+          </p>
+        )}
+
         <SettingRow
-          label={t("settings.history.retentionDays")}
-          description={t("settings.history.retentionDaysDesc")}
+          label={t("settings.history.maxSize")}
+          description={t("settings.history.maxSizeDesc")}
         >
-          <input
-            type="number"
-            min="1"
-            max="365"
-            value={settings.retention_days}
-            onChange={(e) => updateSetting("retention_days", e.target.value)}
-            className="bg-input/60 text-foreground border border-border/50 rounded-lg px-3 py-1.5 text-sm w-20 focus:outline-none focus:ring-1 focus:ring-ring"
-          />
+          <div className="flex items-center gap-2">
+            <input
+              type="number"
+              min="1"
+              max="100"
+              value={settings.max_item_size_mb}
+              onChange={(e) => updateSetting("max_item_size_mb", e.target.value)}
+              className="bg-input/60 text-foreground border border-border/50 rounded-lg glass:rounded-full px-3 py-1.5 text-sm w-20 focus:outline-none focus:ring-1 focus:ring-ring"
+            />
+            <span className="text-xs text-muted-foreground">MB</span>
+          </div>
         </SettingRow>
-      )}
 
-      {settings.retention_policy === "count" && (
         <SettingRow
-          label={t("settings.history.maxItems")}
-          description={t("settings.history.maxItemsDesc")}
+          label={t("settings.history.storageUsed")}
+          description={t("settings.history.storageUsedDesc")}
         >
-          <input
-            type="number"
-            min="10"
-            max="100000"
-            value={settings.retention_count}
-            onChange={(e) => updateSetting("retention_count", e.target.value)}
-            className="bg-input/60 text-foreground border border-border/50 rounded-lg px-3 py-1.5 text-sm w-24 focus:outline-none focus:ring-1 focus:ring-ring"
-          />
+          <span className="text-sm text-foreground tabular-nums">
+            {storageSize !== null ? formatBytes(storageSize) : "..."}
+          </span>
         </SettingRow>
-      )}
 
-      {settings.retention_policy !== "unlimited" && (
-        <p className="text-xs text-muted-foreground/70">{t("settings.history.retentionHint")}</p>
-      )}
-
-      <SettingRow
-        label={t("settings.history.maxSize")}
-        description={t("settings.history.maxSizeDesc")}
-      >
-        <div className="flex items-center gap-2">
-          <input
-            type="number"
-            min="1"
-            max="100"
-            value={settings.max_item_size_mb}
-            onChange={(e) => updateSetting("max_item_size_mb", e.target.value)}
-            className="bg-input/60 text-foreground border border-border/50 rounded-lg px-3 py-1.5 text-sm w-20 focus:outline-none focus:ring-1 focus:ring-ring"
-          />
-          <span className="text-xs text-muted-foreground">MB</span>
-        </div>
-      </SettingRow>
-
-      <SettingRow
-        label={t("settings.history.storageUsed")}
-        description={t("settings.history.storageUsedDesc")}
-      >
-        <span className="text-sm text-foreground tabular-nums">
-          {storageSize !== null ? formatBytes(storageSize) : "..."}
-        </span>
-      </SettingRow>
-
-      <SettingRow label={t("settings.history.clear")} description={t("settings.history.clearDesc")}>
-        <Button
-          variant={confirmClear ? "destructive" : "ghost"}
-          size="sm"
-          onClick={handleClear}
-          className={
-            confirmClear
-              ? ""
+        <SettingRow
+          label={t("settings.history.clear")}
+          description={t("settings.history.clearDesc")}
+        >
+          <Button
+            variant={confirmClear ? "destructive" : "ghost"}
+            size="sm"
+            onClick={handleClear}
+            className={
+              confirmClear
+                ? ""
+                : cleared !== null
+                  ? "bg-overlay text-foreground"
+                  : "text-destructive hover:bg-destructive/10"
+            }
+          >
+            <Trash2 size={13} />
+            {confirmClear
+              ? t("settings.history.confirmClear")
               : cleared !== null
-                ? "bg-overlay text-foreground"
-                : "text-destructive hover:bg-destructive/10"
-          }
-        >
-          <Trash2 size={13} />
-          {confirmClear
-            ? t("settings.history.confirmClear")
-            : cleared !== null
-              ? t("settings.history.cleared", { count: cleared })
-              : t("settings.history.clearAll")}
-        </Button>
-      </SettingRow>
+                ? t("settings.history.cleared", { count: cleared })
+                : t("settings.history.clearAll")}
+          </Button>
+        </SettingRow>
+      </SettingGroup>
     </div>
   );
 }
@@ -505,7 +528,7 @@ function PrivacySettings() {
   const { t } = useTranslation();
 
   return (
-    <div className="space-y-1">
+    <div className="space-y-1 glass:space-y-4">
       <SectionTitle>{t("settings.privacy.title")}</SectionTitle>
 
       {platform() === "macos" && (
@@ -675,20 +698,22 @@ function AboutSettings() {
         </CardContent>
       </Card>
 
-      <SettingRow label={t("update.checkInterval")} description={t("update.checkIntervalDesc")}>
-        <SegmentedControl
-          value={settings.update_check_interval}
-          options={[
-            { value: "daily", icon: <Clock size={13} />, label: t("update.daily") },
-            { value: "weekly", icon: <Clock size={13} />, label: t("update.weekly") },
-            { value: "monthly", icon: <Clock size={13} />, label: t("update.monthly") },
-            { value: "never", icon: <Clock size={13} />, label: t("update.never") },
-          ]}
-          onChange={(v) => updateSetting("update_check_interval", v)}
-        />
-      </SettingRow>
+      <SettingGroup>
+        <SettingRow label={t("update.checkInterval")} description={t("update.checkIntervalDesc")}>
+          <SegmentedControl
+            value={settings.update_check_interval}
+            options={[
+              { value: "daily", icon: <Clock size={13} />, label: t("update.daily") },
+              { value: "weekly", icon: <Clock size={13} />, label: t("update.weekly") },
+              { value: "monthly", icon: <Clock size={13} />, label: t("update.monthly") },
+              { value: "never", icon: <Clock size={13} />, label: t("update.never") },
+            ]}
+            onChange={(v) => updateSetting("update_check_interval", v)}
+          />
+        </SettingRow>
+      </SettingGroup>
 
-      <Card className="border-surface-border bg-surface py-0 overflow-hidden">
+      <Card className="border-surface-border bg-surface py-0 glass:gap-0 overflow-hidden">
         {[
           {
             label: t("settings.about.homepage"),
@@ -775,14 +800,14 @@ function AboutSettings() {
 // --- Shared UI components ---
 
 function SectionTitle({ children }: { children: React.ReactNode }) {
-  return <h2 className="text-base font-semibold mb-3">{children}</h2>;
+  return <h2 className="text-base font-semibold mb-3 glass:hidden">{children}</h2>;
 }
 
 function ShortcutGroup({ title, children }: { title: string; children: React.ReactNode }) {
   return (
     <Card className="border-surface-border bg-surface py-0 overflow-hidden">
       <CardContent className="p-0">
-        <div className="px-4 py-2.5 border-b border-border/30 text-xs font-medium uppercase tracking-wide text-muted-foreground">
+        <div className="px-4 py-2.5 border-b border-border/30 text-xs font-medium uppercase tracking-wide text-muted-foreground glass:normal-case glass:tracking-normal">
           {title}
         </div>
         <div>{children}</div>
@@ -812,6 +837,11 @@ function ShortcutKey({ children }: { children: React.ReactNode }) {
   );
 }
 
+/** Rows of one section; macOS 26+ boxes them like System Settings (index.css). */
+function SettingGroup({ children }: { children: React.ReactNode }) {
+  return <div className="setting-group">{children}</div>;
+}
+
 function SettingRow({
   label,
   description,
@@ -822,7 +852,7 @@ function SettingRow({
   children: React.ReactNode;
 }) {
   return (
-    <div className="flex items-center justify-between py-3 border-b border-border/20">
+    <div className="flex items-center justify-between py-3 border-b border-border/20 last:glass:border-b-0">
       <div className="space-y-0.5 pr-4">
         <div className="text-sm font-medium">{label}</div>
         <div className="text-xs text-muted-foreground/80">{description}</div>
@@ -842,14 +872,15 @@ function SegmentedControl({
   onChange: (v: string) => void;
 }) {
   return (
-    <div className="flex gap-1 p-0.5 rounded-lg bg-overlay-hover">
+    <div className="flex gap-1 p-0.5 rounded-lg glass:gap-0 glass:rounded-control bg-overlay-hover">
       {options.map((opt) => (
         <Button
           key={opt.value}
           variant="ghost"
           size="sm"
+          aria-pressed={value === opt.value}
           onClick={() => onChange(opt.value)}
-          className={`gap-1.5 text-xs ${
+          className={`gap-1.5 text-xs glass:h-7 ${
             value === opt.value
               ? "bg-overlay text-foreground"
               : "text-muted-foreground hover:text-foreground"

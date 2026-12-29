@@ -56,7 +56,7 @@ export function ClipboardCard({ item, selected, onClick, quickIndex }: Clipboard
       >
         {card}
         {showQuickIndex ? (
-          <span className="absolute bottom-2 left-2 z-20 flex h-5 w-5 items-center justify-center rounded bg-primary/85 text-xs font-medium text-primary-foreground backdrop-blur-sm">
+          <span className="absolute bottom-2 left-2 z-20 flex h-5 w-5 items-center justify-center rounded glass:rounded-full bg-primary/85 text-xs font-medium text-primary-foreground backdrop-blur-sm">
             {quickIndex}
           </span>
         ) : null}
@@ -69,7 +69,7 @@ export function ClipboardCard({ item, selected, onClick, quickIndex }: Clipboard
             type="button"
             aria-label={item.note_title ? t("note.edit") : t("note.add")}
             title={item.note_title ? t("note.edit") : t("note.add")}
-            className="flex size-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+            className="flex size-6 items-center justify-center rounded-md glass:rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
             onClick={(e) => {
               e.stopPropagation();
               useNoteEditorStore.getState().open(item);
@@ -82,7 +82,7 @@ export function ClipboardCard({ item, selected, onClick, quickIndex }: Clipboard
             type="button"
             aria-label={t("context.delete")}
             title={t("context.delete")}
-            className="flex size-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-destructive focus-visible:outline-2 focus-visible:outline-ring"
+            className="flex size-6 items-center justify-center rounded-md glass:rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-destructive focus-visible:outline-2 focus-visible:outline-ring"
             onClick={(e) => {
               e.stopPropagation();
               deleteItem(item.id);

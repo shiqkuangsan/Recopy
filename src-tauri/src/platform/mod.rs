@@ -5,6 +5,10 @@ mod hook_session;
 pub mod nspanel;
 
 #[cfg(target_os = "macos")]
+mod context_menu;
+#[cfg(target_os = "macos")]
+pub use context_menu::platform_show_context_menu;
+#[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::*;
@@ -38,6 +42,16 @@ pub mod motion {
     /// HUD: visible hold, then fade (native on macOS, `.hud-leave` elsewhere).
     pub const HUD_HOLD_MS: u64 = 750;
     pub const HUD_FADE_OUT_MS: u64 = 220;
+}
+
+/// One command of a native context menu.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub struct MenuEntry {
+    pub id: String,
+    pub label: String,
+    /// SF Symbol name.
+    pub symbol: String,
 }
 
 /// Run `f` inside an Objective-C autorelease pool on macOS (no-op elsewhere).

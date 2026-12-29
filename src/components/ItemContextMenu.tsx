@@ -1,5 +1,6 @@
 import { useNoteEditorStore } from "../stores/note-editor-store";
 import { Pencil } from "lucide-react";
+import { Slot } from "radix-ui";
 import { useTranslation } from "react-i18next";
 import { Clipboard, ClipboardPaste, ExternalLink, FileText, Star, Trash2 } from "lucide-react";
 import type { ClipboardItem } from "../lib/types";
@@ -7,6 +8,7 @@ import { pasteItem, copyToClipboard, pasteAsPlainText } from "../lib/paste";
 import { useClipboardStore } from "../stores/clipboard-store";
 import { useCopyHud } from "../stores/copy-hud-store";
 import { invoke } from "@tauri-apps/api/core";
+import { showNativeMenu, type MenuAction } from "../lib/native-menu";
 import {
   ContextMenu,
   ContextMenuContent,
@@ -42,6 +44,39 @@ export function ItemContextMenu({ item, children }: ItemContextMenuProps) {
       );
     }
   };
+
+  const openNativeMenu = (event: React.MouseEvent) => {
+    event.preventDefault();
+    const action = (id: string, label: string, symbol: string, run: () => void): MenuAction => ({
+      id,
+      label,
+      symbol,
+      run,
+    });
+    const linkActions =
+      item.content_type === "link"
+        ? [null, action("open", t("context.openInBrowser"), "safari", handleOpenInBrowser)]
+        : [];
+    void showNativeMenu([
+      action("paste", t("context.paste"), "doc.on.clipboard", handlePaste),
+      action("paste-plain", t("context.pasteAsPlainText"), "text.alignleft", handlePastePlain),
+      action("copy", t("context.copyToClipboard"), "doc.on.doc", handleCopy),
+      ...linkActions,
+      null,
+      item.is_favorited
+        ? action("favorite", t("context.unfavorite"), "star.slash", handleToggleFavorite)
+        : action("favorite", t("context.favorite"), "star", handleToggleFavorite),
+      action("note", item.note_title ? t("note.edit") : t("note.add"), "square.and.pencil", () =>
+        useNoteEditorStore.getState().open(item),
+      ),
+      null,
+      action("delete", t("context.delete"), "trash", handleDelete),
+    ]).catch((e) => console.error("Failed to show context menu:", e));
+  };
+
+  if (document.documentElement.dataset.platform === "macos") {
+    return <Slot.Root onContextMenu={openNativeMenu}>{children}</Slot.Root>;
+  }
 
   return (
     <ContextMenu>

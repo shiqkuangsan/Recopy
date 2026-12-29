@@ -399,7 +399,7 @@ export function ClipboardList() {
   // L/R mode: flat virtualized vertical list without grouping
   if (isVertical) {
     return (
-      <div ref={verticalParentRef} className="h-full overflow-y-auto no-scrollbar">
+      <div ref={verticalParentRef} className="scroll-edge h-full overflow-y-auto no-scrollbar">
         <div className="relative w-full" style={{ height: verticalVirtualizer.getTotalSize() }}>
           {verticalVirtualizer.getVirtualItems().map((virtualRow) => {
             const item = items[virtualRow.index];
@@ -466,7 +466,7 @@ export function ClipboardList() {
   return (
     <div
       ref={groupScrollRef}
-      className={`h-full overflow-y-auto no-scrollbar ${isReversed ? "flex flex-col-reverse" : "pb-4"}`}
+      className={`scroll-edge h-full overflow-y-auto no-scrollbar ${isReversed ? "flex flex-col-reverse" : "pb-4"}`}
     >
       {/* Spacer at scroll-end for reversed mode (visually at top due to flex-col-reverse) */}
       {isReversed && <div className="shrink-0 h-4" />}

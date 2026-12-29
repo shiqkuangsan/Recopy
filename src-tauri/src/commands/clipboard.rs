@@ -1119,6 +1119,24 @@ pub fn show_copy_hud(app: AppHandle) {
     });
 }
 
+/// Pop up a native context menu at the pointer; resolves to the chosen entry's id.
+/// macOS only: other platforms draw their menu in the page.
+#[tauri::command]
+pub async fn show_context_menu(
+    app: AppHandle,
+    items: Vec<Option<crate::platform::MenuEntry>>,
+) -> Result<Option<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::platform::platform_show_context_menu(&app, items).await
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, items);
+        Err("Native context menus are only available on macOS".to_string())
+    }
+}
+
 /// Open the settings window.
 #[tauri::command]
 pub async fn open_settings_window(app: AppHandle, db: State<'_, DbPool>) -> Result<(), String> {
@@ -1314,6 +1332,16 @@ pub fn system_prefers_light() -> Option<bool> {
 /// macOS 26+ draws the title bar over the window background, so this must
 /// track every theme change, not just window creation.
 pub fn settings_window_background(is_light: Option<bool>) -> Option<tauri::window::Color> {
+    #[cfg(target_os = "macos")]
+    if crate::platform::supports_liquid_glass() {
+        return is_light.map(|light| {
+            if light {
+                tauri::window::Color(0xFF, 0xFF, 0xFF, 0xFF)
+            } else {
+                tauri::window::Color(0x1E, 0x1E, 0x1E, 0xFF)
+            }
+        });
+    }
     is_light.map(|light| {
         if light {
             tauri::window::Color(0xF4, 0xF4, 0xF5, 0xFF) // zinc-100
@@ -1388,7 +1416,7 @@ fn apply_window_effects(app: &AppHandle, theme: &str) {
             } else {
                 Effect::HudWindow
             };
-            let effects = crate::platform::glass_effects(fallback, 12.0);
+            let effects = crate::platform::glass_effects(fallback, "main");
             let _ = main_window.set_effects(vibrancy.then_some(effects));
         }
         let _ = main_window.set_theme(window_theme);
@@ -1403,6 +1431,10 @@ fn apply_window_effects(app: &AppHandle, theme: &str) {
             Some(is_light)
         };
         let _ = settings_window.set_background_color(settings_window_background(known_light));
+        #[cfg(target_os = "macos")]
+        if crate::platform::supports_liquid_glass() {
+            let _ = settings_window.set_effects(vibrancy.then(crate::platform::settings_effects));
+        }
     }
     if let Some(preview_window) = app.get_webview_window("preview") {
         let _ = preview_window.set_theme(window_theme);
@@ -1413,7 +1445,7 @@ fn apply_window_effects(app: &AppHandle, theme: &str) {
     // HudWindow is a dark-only material, so light theme uses Popover instead
     // (it left the light preview sitting on a dark gray backdrop).
     #[cfg(target_os = "macos")]
-    for (label, radius) in [("preview", 16.0), ("hud", 20.0)] {
+    for label in ["preview", "hud"] {
         use tauri::window::Effect;
 
         if let Some(window) = app.get_webview_window(label) {
@@ -1424,7 +1456,7 @@ fn apply_window_effects(app: &AppHandle, theme: &str) {
                 Effect::HudWindow
             };
             let _ = window
-                .set_effects(vibrancy.then(|| crate::platform::glass_effects(fallback, radius)));
+                .set_effects(vibrancy.then(|| crate::platform::glass_effects(fallback, label)));
         }
     }
 }

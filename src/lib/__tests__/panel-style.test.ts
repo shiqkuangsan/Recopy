@@ -46,6 +46,12 @@ describe("panel style", () => {
     expect(getMainPanelClassName({ isMac: true, isTop: false })).not.toContain("bg-background");
   });
 
+  it("puts the macOS window surface on the shell, so it stays put while the panel slides in", () => {
+    expect(getMainWindowShellClassName(true)).toContain("window-surface");
+    expect(getMainPanelClassName({ isMac: true, isTop: false })).not.toContain("window-surface");
+    expect(getMainWindowShellClassName(false)).not.toContain("window-surface");
+  });
+
   it("preserves top mode reverse layout", () => {
     expect(getMainPanelClassName({ isMac: false, isTop: true })).toContain("flex-col-reverse");
     expect(getMainPanelClassName({ isMac: false, isTop: false })).toContain("flex-col");

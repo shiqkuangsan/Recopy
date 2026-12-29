@@ -4,6 +4,10 @@
 /* shadcn/ui: Map dark: variant to data-theme attribute instead of .dark class */
 @custom-variant dark (&:is([data-theme="dark"] *));
 
+/* macOS 26+ only (main.tsx sets data-glass): shapes that follow the Liquid Glass design.
+   Windows and older macOS keep the classic look. */
+@custom-variant glass (&:is([data-glass="on"] *));
+
 /* Recopy theme tokens - Dark mode (default) */
 @theme {
   --color-background: #09090B;
@@ -44,6 +48,18 @@
   --radius-md: 8px;
   --radius-lg: 12px;
   --radius-xl: 16px;
+
+  /* By role; the Liquid Glass block below reshapes them */
+  --radius-control: 8px;
+  --radius-item: 8px;
+  --radius-card: 12px;
+  --radius-popover: 8px;
+
+  /* Segmented controls in the panel header: a track, and its selected segment */
+  --color-track: transparent;
+  --color-segment: var(--color-primary);
+  --color-segment-foreground: var(--color-primary-foreground);
+  --color-separator: var(--color-border);
 
   --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
 }
@@ -128,6 +144,205 @@ html[data-theme="dark"] {
   --color-chrome: #E4E4E7;
   --color-chrome-strong: #FAFAFA;
   --color-chrome-muted: #D4D4D8;
+}
+
+/* Window corner radii: keep in step with window_radius() in platform/macos.rs */
+html {
+  --radius-panel: 12px;
+  --radius-preview: 16px;
+  --radius-hud: 20px;
+  --track-inset: 0px;
+}
+
+html[data-platform="macos"] {
+  --font-sans: -apple-system, BlinkMacSystemFont, ui-sans-serif, system-ui, sans-serif;
+}
+
+/* ── Liquid Glass (macOS 26+) ────────────────────────────────────────────
+   Each window is one sheet of native glass. What sits on it uses fills, never
+   a second layer of glass, and shapes are concentric with the window corner.
+   Values follow NSColor's label, fill and separator colours on macOS 27. */
+html[data-glass="on"] {
+  --radius-panel: 24px;
+  --radius-preview: 24px;
+  --radius-hud: 28px;
+  --radius-control: 999px;
+  --radius-item: 8px;
+  --radius-card: 14px;
+  --radius-popover: 14px;
+  --track-inset: 2px;
+  --color-segment: var(--color-overlay);
+  --color-segment-foreground: var(--color-foreground);
+}
+
+html[data-glass="on"][data-theme="dark"] {
+  /* Regular glass turns mid-grey over a bright desktop and a tintColor only makes it
+     greyer, so this layer is what keeps secondary text readable. */
+  --color-scrim: rgb(22 22 24 / 0.55);
+  --color-background: #1E1E1E;
+  --color-foreground: rgb(255 255 255 / 0.92);
+  --color-card: #2A2A2C;
+  --color-card-foreground: rgb(255 255 255 / 0.92);
+  --color-popover: rgb(44 44 46 / 0.94);
+  --color-popover-foreground: rgb(255 255 255 / 0.92);
+  --color-primary: #0A84FF;
+  --color-primary-foreground: #FFFFFF;
+  --color-secondary: rgb(255 255 255 / 0.12);
+  --color-muted: rgb(255 255 255 / 0.12);
+  --color-muted-foreground: rgb(255 255 255 / 0.7);
+  --color-accent: rgb(255 255 255 / 0.1);
+  --color-destructive: #FF4245;
+  --color-border: rgb(255 255 255 / 0.14);
+  --color-separator: rgb(255 255 255 / 0.12);
+  --color-input: rgb(255 255 255 / 0.1);
+  --color-ring: #0A84FF;
+  --color-overlay: rgb(255 255 255 / 0.18);
+  --color-overlay-hover: rgb(255 255 255 / 0.07);
+  --color-track: rgb(255 255 255 / 0.08);
+  --color-surface: rgb(255 255 255 / 0.08);
+  --color-surface-hover: rgb(255 255 255 / 0.12);
+  --color-surface-border: rgb(255 255 255 / 0.06);
+  --color-surface-border-hover: rgb(255 255 255 / 0.12);
+  --color-selected: rgb(10 132 255 / 0.26);
+  --color-inset: rgb(255 255 255 / 0.06);
+  --color-preview-surface: rgb(255 255 255 / 0.07);
+  --color-chrome: rgb(255 255 255 / 0.85);
+  --color-chrome-strong: #FFFFFF;
+  --color-chrome-muted: rgb(255 255 255 / 0.7);
+}
+
+html[data-glass="on"][data-theme="light"] {
+  --color-scrim: rgb(255 255 255 / 0.55);
+  --color-background: #FFFFFF;
+  --color-foreground: rgb(0 0 0 / 0.88);
+  --color-card: #FFFFFF;
+  --color-card-foreground: rgb(0 0 0 / 0.88);
+  --color-popover: rgb(250 250 250 / 0.94);
+  --color-popover-foreground: rgb(0 0 0 / 0.88);
+  --color-primary: #007AFF;
+  --color-secondary: rgb(0 0 0 / 0.07);
+  --color-muted: rgb(0 0 0 / 0.08);
+  --color-muted-foreground: rgb(0 0 0 / 0.62);
+  --color-accent: rgb(0 0 0 / 0.06);
+  --color-destructive: #E30B14;
+  --color-border: rgb(0 0 0 / 0.12);
+  --color-separator: rgb(0 0 0 / 0.1);
+  --color-input: rgb(0 0 0 / 0.07);
+  --color-ring: #007AFF;
+  --color-overlay: rgb(0 0 0 / 0.1);
+  --color-overlay-hover: rgb(0 0 0 / 0.05);
+  --color-track: rgb(0 0 0 / 0.05);
+  --color-surface: rgb(255 255 255 / 0.55);
+  --color-surface-hover: rgb(255 255 255 / 0.75);
+  --color-surface-border: rgb(0 0 0 / 0.06);
+  --color-surface-border-hover: rgb(0 0 0 / 0.12);
+  --color-selected: rgb(219 236 255 / 0.92);
+  --color-inset: rgb(0 0 0 / 0.045);
+  --color-preview-surface: rgb(255 255 255 / 0.6);
+  --color-chrome: rgb(0 0 0 / 0.75);
+  --color-chrome-strong: rgb(0 0 0 / 0.9);
+  --color-chrome-muted: rgb(0 0 0 / 0.6);
+}
+
+/* Settings: grouped boxes on an opaque content pane, not cards on glass */
+html[data-glass="on"][data-page="settings"][data-theme="dark"] {
+  --color-surface: rgb(255 255 255 / 0.045);
+}
+html[data-glass="on"][data-page="settings"][data-theme="light"] {
+  --color-surface: rgb(0 0 0 / 0.035);
+}
+
+/* System Settings > Accessibility > Increase contrast */
+@media (prefers-contrast: more) {
+  html[data-glass="on"][data-theme="dark"] {
+    --color-scrim: rgb(22 22 24 / 0.9);
+    --color-muted-foreground: rgb(255 255 255 / 0.88);
+    --color-chrome-muted: rgb(255 255 255 / 0.88);
+    --color-surface-border: rgb(255 255 255 / 0.45);
+    --color-border: rgb(255 255 255 / 0.45);
+  }
+  html[data-glass="on"][data-theme="light"] {
+    --color-scrim: rgb(255 255 255 / 0.92);
+    --color-muted-foreground: rgb(0 0 0 / 0.8);
+    --color-chrome-muted: rgb(0 0 0 / 0.8);
+    --color-surface-border: rgb(0 0 0 / 0.45);
+    --color-border: rgb(0 0 0 / 0.45);
+  }
+}
+
+/* The sheet of glass itself: scrim plus the corner that clips the content */
+html[data-glass="on"] .window-surface {
+  background-color: var(--color-scrim);
+  border-radius: var(--window-radius, var(--radius-panel));
+  overflow: hidden;
+}
+
+/* Popovers, dialogs and tooltips float inside the glass window: a blurred standard
+   material separates them, since glass must not stack on glass. */
+html[data-glass="on"] .material-popover {
+  background-color: var(--color-popover);
+  -webkit-backdrop-filter: blur(24px) saturate(1.6);
+  backdrop-filter: blur(24px) saturate(1.6);
+  box-shadow: 0 10px 32px rgb(0 0 0 / 0.28);
+}
+
+/* Soft scroll edge: content dissolves at the header instead of being cut off */
+html[data-glass="on"] .scroll-edge {
+  -webkit-mask-image: linear-gradient(to bottom, transparent, #000 6px);
+  mask-image: linear-gradient(to bottom, transparent, #000 6px);
+}
+
+/* Settings window: the native unified toolbar overlays the top 66px */
+html[data-glass="on"] .settings-content {
+  background-color: var(--color-background);
+}
+html[data-glass="on"] .settings-titlebar {
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: 10;
+  height: 66px;
+  padding: 14px 20px 0;
+  font-size: 15px;
+  line-height: 24px;
+  font-weight: 700;
+  background-color: color-mix(in srgb, var(--color-background) 80%, transparent);
+  -webkit-backdrop-filter: blur(20px);
+  backdrop-filter: blur(20px);
+  border-bottom: 1px solid var(--color-separator);
+}
+html[data-glass="on"] .setting-group {
+  padding-inline: 14px;
+  border-radius: 12px;
+  background-color: var(--color-surface);
+}
+html[data-glass="on"][data-page="settings"] [data-slot="card"] {
+  border-color: transparent;
+  border-radius: 12px;
+  box-shadow: none;
+}
+html[data-glass="on"][data-vibrancy="off"] .settings-sidebar {
+  background-color: color-mix(in srgb, var(--color-background) 96%, var(--color-foreground));
+}
+
+/* Switch: the macOS 26+ proportions, a wide capsule knob */
+html[data-glass="on"] [data-slot="switch"] {
+  width: 42px;
+  height: 20px;
+  padding: 2px;
+  border: 0;
+  box-shadow: none;
+}
+html[data-glass="on"] [data-slot="switch"][data-state="unchecked"] {
+  background-color: var(--color-overlay);
+}
+html[data-glass="on"] [data-slot="switch-thumb"] {
+  width: 25px;
+  height: 16px;
+  background-color: #fff;
+  box-shadow: 0 1px 3px rgb(0 0 0 / 0.2);
+}
+html[data-glass="on"] [data-slot="switch-thumb"][data-state="checked"] {
+  translate: 13px 0;
 }
 
 /* Motion tokens. Window-level fades on macOS are native (see platform::motion);
@@ -438,7 +653,7 @@ html[data-theme="dark"] {
    so colours no longer depend on the desktop wallpaper. Windows is always solid. */
 html[data-platform="macos"][data-vibrancy="off"] .window-surface {
   background-color: var(--color-background);
-  border-radius: var(--window-radius, 12px);
+  border-radius: var(--window-radius, var(--radius-panel));
   box-shadow: inset 0 0 0 1px var(--color-surface-border);
 }
 
@@ -527,4 +742,18 @@ html[data-theme="light"] ::-webkit-scrollbar-thumb {
 
 html[data-theme="light"] ::-webkit-scrollbar-thumb:hover {
   background: #A1A1AA;
+}
+
+/* macOS 26+ scrollers: a neutral capsule floating clear of the window edge */
+html[data-glass="on"] ::-webkit-scrollbar {
+  width: 12px;
+  height: 12px;
+}
+html[data-glass="on"] ::-webkit-scrollbar-thumb {
+  border: 3px solid transparent;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--color-foreground) 28%, transparent) padding-box;
+}
+html[data-glass="on"] ::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--color-foreground) 45%, transparent) padding-box;
 }
