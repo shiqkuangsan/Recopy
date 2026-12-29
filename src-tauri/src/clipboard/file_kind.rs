@@ -66,7 +66,9 @@ impl FileKind {
 
 /// Lowercase extension; for dotfiles and bare names such as `Dockerfile` the whole name.
 pub fn type_token(name: &str) -> String {
-    let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    // Elsewhere a backslash is an ordinary character of a name.
+    let separators: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+    let name = name.rsplit(separators).next().unwrap_or(name);
     match name.rsplit_once('.') {
         Some((_, extension)) => extension,
         None => name,
@@ -208,6 +210,10 @@ mod tests {
             (".gitignore", FileKind::Text),
             ("/a/b.c/LICENSE", FileKind::Text),
             (r"C:\Users\me\photo.HEIC", FileKind::Image),
+            #[cfg(unix)]
+            (r"notes.txt\README", FileKind::Other),
+            #[cfg(windows)]
+            (r"C:\notes.txt\README", FileKind::Text),
             ("report.final.PDF", FileKind::Pdf),
             ("backup.tar.gz", FileKind::Archive),
             ("clip.mov", FileKind::Video),

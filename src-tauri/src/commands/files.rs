@@ -2,7 +2,7 @@
 //! disk, so it runs on blocking workers and gives up instead of keeping the panel waiting.
 
 use crate::clipboard::file_kind::{FileKind, classify, is_special};
-use crate::clipboard::files::{ResolvedFile, SOURCE_MISSING, resolve, same_content};
+use crate::clipboard::files::{ResolvedFile, SOURCE_MISSING, resolve, same_content, same_snapshot};
 use crate::clipboard::preview::{self, FilePreview, PreviewMode, stored_kind};
 use crate::clipboard::resources;
 use crate::db::{
@@ -30,9 +30,10 @@ static PICTURE_SLOTS: Semaphore = Semaphore::const_new(2);
 /// keeps its slot until the system gives up.
 static STATUS_SLOTS: Semaphore = Semaphore::const_new(8);
 static LOOKUP_SLOTS: Semaphore = Semaphore::const_new(8);
+static PREVIEW_SLOTS: Semaphore = Semaphore::const_new(4);
 
 /// Items whose files could not be drawn. Asking again on every scroll would be wasted
-/// work; a restart or copying the file again gives them another chance.
+/// work; a restart, opening the preview or copying the file again gives them another chance.
 static WITHOUT_THUMBNAIL: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
 
 pub fn retry_thumbnail(id: &str) {
@@ -208,10 +209,8 @@ pub async fn get_preview_picture(
 pub async fn build_preview(pool: &SqlitePool, id: &str) -> Result<FilePreview, String> {
     let location = location(pool, id).await?;
     let fallback = FilePreview::unavailable(&location);
-    let task = tokio::task::spawn_blocking(move || preview::build(&location));
-    let mut preview = match tokio::time::timeout(DISK_TIMEOUT, task).await {
-        Ok(Ok(preview)) => preview,
-        _ => return Ok(fallback),
+    let Some(mut preview) = on_disk(&PREVIEW_SLOTS, move || preview::build(&location)).await else {
+        return Ok(fallback);
     };
 
     let wants_shape = matches!(
@@ -219,6 +218,7 @@ pub async fn build_preview(pool: &SqlitePool, id: &str) -> Result<FilePreview, S
         PreviewMode::Page | PreviewMode::Video | PreviewMode::Pdf | PreviewMode::Image
     );
     if wants_shape && preview.dimensions.is_none() {
+        retry_thumbnail(id);
         let (pool, id) = (pool.clone(), id.to_string());
         // A task of its own: a slow thumbnail still gets stored after we stop waiting.
         let task = tokio::spawn(async move { ensure_thumbnail(&pool, &id).await });
@@ -234,6 +234,32 @@ pub async fn build_preview(pool: &SqlitePool, id: &str) -> Result<FilePreview, S
         }
     }
     Ok(preview)
+}
+
+/// Kept copies can be opened, and so edited. An item whose copy no longer is what was copied
+/// stays as it is, but stops standing for that content: the fresh copy gets its own item.
+pub async fn release_edited_copies(
+    pool: &SqlitePool,
+    hash: &str,
+    fresh: &Path,
+) -> Result<(), String> {
+    let kept = queries::get_snapshots_by_hash(pool, hash)
+        .await
+        .map_err(|e| e.to_string())?;
+    for (id, dir) in kept {
+        let fresh = fresh.to_path_buf();
+        let intact = tokio::task::spawn_blocking(move || {
+            same_snapshot(&fresh, dir.as_ref()).unwrap_or(false)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        if !intact {
+            queries::release_hash(pool, &id)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -360,6 +386,34 @@ mod tests {
             },
         };
         queries::insert_item(pool, &item).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_edited_copy_no_longer_stands_for_what_was_copied() {
+        let pool = crate::db::test_pool().await;
+        let root = std::env::temp_dir().join(format!("recopy-edited-{}", uuid::Uuid::new_v4()));
+        let [kept, fresh] = ["kept", "fresh"].map(|name| {
+            let dir = root.join(name);
+            std::fs::create_dir_all(dir.join("0")).unwrap();
+            std::fs::write(dir.join("0/report.txt"), b"original").unwrap();
+            dir
+        });
+        let id = file_item(&pool, Path::new("/tmp/report.txt"), FileKind::Text).await;
+        sqlx::query("UPDATE clipboard_items SET content_hash = 'hash', snapshot_dir = ?")
+            .bind(kept.to_str())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let found = || queries::find_and_bump_by_hash(&pool, "hash");
+
+        release_edited_copies(&pool, "hash", &fresh).await.unwrap();
+        assert_eq!(found().await.unwrap(), Some(id.clone()));
+        std::fs::write(kept.join("0/report.txt"), b"edited!!").unwrap();
+        release_edited_copies(&pool, "hash", &fresh).await.unwrap();
+        assert_eq!(found().await.unwrap(), None);
+        let location = location(&pool, &id).await.unwrap();
+        assert_eq!(location.snapshot_dir.as_deref(), kept.to_str());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

@@ -128,7 +128,10 @@ pub fn remove_orphans(app_data: &Path, known: &std::collections::HashSet<String>
         let Ok(months) = std::fs::read_dir(app_data.join(root)) else {
             continue;
         };
-        for month in months.flatten().filter(|entry| entry.path().is_dir()) {
+        // Not through links: what they lead to is not ours to delete.
+        let is_own_dir =
+            |entry: &std::fs::DirEntry| entry.file_type().is_ok_and(|kind| kind.is_dir());
+        for month in months.flatten().filter(is_own_dir) {
             let Ok(entries) = std::fs::read_dir(month.path()) else {
                 continue;
             };
@@ -315,7 +318,17 @@ mod tests {
                 known.insert(snapshot.to_string_lossy().to_string());
             }
         }
+        #[cfg(unix)]
+        let outside = {
+            let outside = root.0.join("Documents");
+            std::fs::create_dir(&outside).unwrap();
+            std::fs::write(outside.join("mine.txt"), b"x").unwrap();
+            std::os::unix::fs::symlink(&outside, root.0.join("files/2026-11")).unwrap();
+            outside.join("mine.txt")
+        };
         assert_eq!(remove_orphans(&root.0, &known), 2);
+        #[cfg(unix)]
+        assert!(outside.exists());
         assert!(known.iter().all(|path| Path::new(path).exists()));
         assert_eq!(remove_orphans(&root.0, &known), 0);
     }

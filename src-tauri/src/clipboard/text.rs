@@ -53,10 +53,10 @@ pub fn looks_like_text(head: &[u8]) -> bool {
     }
 }
 
-/// Decode to a string plus the name of the encoding that was used.
-pub fn decode(bytes: &[u8]) -> (String, &'static str) {
-    let encoding = if Encoding::for_bom(bytes).is_some() {
-        UTF_8 // decode() below switches to whatever the byte order mark says.
+/// The most likely encoding. `decode` of the result still follows a byte order mark.
+pub fn detect(bytes: &[u8]) -> &'static Encoding {
+    if Encoding::for_bom(bytes).is_some() {
+        UTF_8 // Decoding switches to whatever the byte order mark says.
     } else if let Some(utf16) = utf16_without_bom(bytes) {
         utf16 // Before UTF-8, which accepts the zero bytes as characters.
     } else if is_utf8_prefix(bytes) {
@@ -65,8 +65,12 @@ pub fn decode(bytes: &[u8]) -> (String, &'static str) {
         let mut detector = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Allow);
         detector.feed(bytes, true);
         detector.guess(None, chardetng::Utf8Detection::Allow)
-    };
-    let (text, used, _) = encoding.decode(bytes);
+    }
+}
+
+/// Decode to a string plus the name of the encoding that was used.
+pub fn decode(bytes: &[u8]) -> (String, &'static str) {
+    let (text, used, _) = detect(bytes).decode(bytes);
     (text.into_owned(), used.name())
 }
 

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Marked } from "marked";
+import { useTranslation } from "react-i18next";
 import { parseDelimited } from "../../lib/delimited";
 import { HtmlContent } from "./HtmlContent";
 import { PlainTextPreview } from "./ReadableCard";
@@ -52,32 +53,45 @@ export function MarkdownPreview({ text }: { text: string }) {
   return <HtmlContent html={html} className="markdown" />;
 }
 
-export function TablePreview({ text }: { text: string }) {
-  const [header = [], ...rows] = useMemo(() => parseDelimited(text, MAX_ROWS + 1), [text]);
+/** `truncated`: the text itself was cut, which the caller already says. */
+export function TablePreview({ text, truncated }: { text: string; truncated: boolean }) {
+  // One more than is shown tells whether there are more.
+  const [header = [], ...parsed] = useMemo(() => parseDelimited(text, MAX_ROWS + 2), [text]);
+  const rows = parsed.slice(0, MAX_ROWS);
+  const width = Math.max(header.length, ...rows.map((row) => row.length));
+  const columns = Array.from({ length: width }, (_, column) => column);
   const cell = "max-w-80 truncate border-b border-surface-border px-2.5 py-1.5 text-left";
 
   return (
-    <table className="min-w-full border-collapse text-sm text-foreground">
-      <thead>
-        <tr>
-          {header.map((value, column) => (
-            <th key={column} title={value} className={`${cell} font-medium`}>
-              {value}
-            </th>
-          ))}
-        </tr>
-      </thead>
-      <tbody>
-        {rows.map((row, index) => (
-          <tr key={index}>
-            {header.map((_, column) => (
-              <td key={column} title={row[column]} className={cell}>
-                {row[column]}
-              </td>
+    <>
+      <table className="min-w-full border-collapse text-sm text-foreground">
+        <thead>
+          <tr>
+            {columns.map((column) => (
+              <th key={column} title={header[column]} className={`${cell} font-medium`}>
+                {header[column]}
+              </th>
             ))}
           </tr>
-        ))}
-      </tbody>
-    </table>
+        </thead>
+        <tbody>
+          {rows.map((row, index) => (
+            <tr key={index}>
+              {columns.map((column) => (
+                <td key={column} title={row[column]} className={cell}>
+                  {row[column]}
+                </td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {parsed.length > MAX_ROWS && !truncated && <TruncationNotice />}
+    </>
   );
+}
+
+export function TruncationNotice() {
+  const { t } = useTranslation();
+  return <p className="mt-3 text-xs text-muted-foreground">{t("preview.truncated")}</p>;
 }

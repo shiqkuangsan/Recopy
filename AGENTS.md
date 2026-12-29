@@ -42,7 +42,7 @@ Tauri v2 **cross-platform** desktop app: **React 19 frontend** communicating wit
 | `db/` | SQLite via SQLx — `models.rs` (types), `queries.rs` (SQL), `mod.rs` (pool init + migrations) |
 | `clipboard/mod.rs` | Utilities: SHA-256 hashing, thumbnail generation (400px, async for files), original image storage |
 | `clipboard/file_kind.rs` | The only place that decides what type a file is (name → system → bytes); stored as `file_kind` |
-| `clipboard/files.rs` | File capture: temporary files are copied to `app_data/files/`, everything else is a path reference |
+| `clipboard/files.rs` | File capture: temporary files within the size limit are copied to `app_data/files/`, everything else is a path reference |
 | `clipboard/preview.rs`, `text.rs` | What the preview window shows for a file; text encoding detection |
 | `platform/files/` | System file types, thumbnails, open and reveal per platform (Quick Look Thumbnailing / Shell) |
 | `platform/macos.rs` | NSPanel integration — floating non-activating panel, HUD panel, main-thread dispatch for AppKit |
@@ -95,7 +95,7 @@ ClipboardItem: id (UUID), content_type (plain_text|rich_text|image|file|link),
 - Images: original saved to `app_data/images/YYYY-MM/{uuid}.png`, thumbnail (400px) stored as blob in DB
 - File thumbnails: generated async in background, avoids blocking clipboard processing
 - Files copied together form one item. Files, folders and app bundles are stored as path references
-- Temporary files: a lone picture becomes an image item, others are copied to `app_data/files/` and removed with their item
+- Temporary files: a lone picture becomes an image item, others are copied to `app_data/files/` and removed with their item. Above the size limit (all of them together) they stay path references
 - Dedup: SHA-256 hash check before insert (images also by pixels) — duplicates bump `updated_at` instead
 - Size limit: configurable max_item_size_mb (default 10MB) applies to what Recopy stores itself, not to referenced files
 

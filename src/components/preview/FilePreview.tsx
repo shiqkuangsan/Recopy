@@ -8,11 +8,10 @@ import { FileKindIcon } from "../FileKindIcon";
 import { EntryList } from "./EntryList";
 import { ImagePreview, SystemPicture } from "./ImagePreview";
 import { ReadableCard } from "./ReadableCard";
-import { CodePreview, MarkdownPreview, TablePreview } from "./TextPreview";
+import { CodePreview, MarkdownPreview, TablePreview, TruncationNotice } from "./TextPreview";
 
 /** A file in whatever form the backend chose for it. Mounted anew for every opening. */
 export function FilePreview({ detail, closing }: { detail: ItemDetail; closing: boolean }) {
-  const { t } = useTranslation();
   const { file, id } = detail;
   const info = <FileInfo detail={detail} />;
 
@@ -45,13 +44,11 @@ export function FilePreview({ detail, closing }: { detail: ItemDetail; closing: 
         {file.mode === "markdown" ? (
           <MarkdownPreview text={file.text.content} />
         ) : file.mode === "table" ? (
-          <TablePreview text={file.text.content} />
+          <TablePreview text={file.text.content} truncated={file.text.truncated} />
         ) : (
           <CodePreview text={file.text.content} name={detail.file_name ?? ""} />
         )}
-        {file.text.truncated && (
-          <p className="mt-3 text-xs text-muted-foreground">{t("preview.truncated")}</p>
-        )}
+        {file.text.truncated && <TruncationNotice />}
       </ReadableCard>
     );
   }

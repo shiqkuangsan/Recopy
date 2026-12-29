@@ -78,6 +78,29 @@ pub async fn find_and_bump_by_hash(
     Ok(row.map(|(id,)| id))
 }
 
+/// Items with this content that keep copies of their files, and where.
+pub async fn get_snapshots_by_hash(
+    pool: &SqlitePool,
+    hash: &str,
+) -> Result<Vec<(String, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, snapshot_dir FROM clipboard_items
+         WHERE content_hash = ? AND snapshot_dir IS NOT NULL",
+    )
+    .bind(hash)
+    .fetch_all(pool)
+    .await
+}
+
+/// Give an item an identity nothing else can have, so that no new copy is merged into it.
+pub async fn release_hash(pool: &SqlitePool, id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE clipboard_items SET content_hash = content_hash || ':' || id WHERE id = ?")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Reuse an exact legacy record without rewriting its hash, favorites, or metadata.
 /// Legacy hashes covered only content bytes, so type and rich bytes must also match.
 pub async fn find_and_bump_legacy(

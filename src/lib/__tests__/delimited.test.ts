@@ -17,6 +17,21 @@ describe("parseDelimited", () => {
       ["1", "2", "3"],
     ]);
     expect(parseDelimited("a;b\n1,5;2", 10)[1]).toEqual(["1,5", "2"]);
+    expect(parseDelimited('"A,,\nB"\tC\n1\t2', 10)).toEqual([
+      ["A,,\nB", "C"],
+      ["1", "2"],
+    ]);
+  });
+
+  it("ends records at a lone carriage return, except inside quotes", () => {
+    expect(parseDelimited('a,b\r1,"2\r3"\r', 10)).toEqual([
+      ["a", "b"],
+      ["1", "2\r3"],
+    ]);
+  });
+
+  it("keeps a record that is one quoted empty field", () => {
+    expect(parseDelimited('""\nA\n\nB', 10)).toEqual([[""], ["A"], ["B"]]);
   });
 
   it("stops at the row limit", () => {

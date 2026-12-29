@@ -1,5 +1,5 @@
 import { useNoteEditorStore } from "../stores/note-editor-store";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   Clipboard,
@@ -56,10 +56,13 @@ export function ItemContextMenu({ item, children }: ItemContextMenuProps) {
   const isFile = item.content_type === "file";
   const [status, setStatus] = useState<FileStatus | null>(null);
   const lost = status !== null && status.total > 0 && status.missing === status.total;
+  const latestCheck = useRef(0);
   const handleOpenChange = (open: boolean) => {
     if (!open || !isFile) return;
+    const check = ++latestCheck.current;
     invoke<FileStatus>("get_file_status", { id: item.id })
-      .then(setStatus)
+      // A slow answer to an earlier opening says nothing about now.
+      .then((value) => check === latestCheck.current && setStatus(value))
       .catch((e) => console.error("Failed to check file:", e));
   };
 

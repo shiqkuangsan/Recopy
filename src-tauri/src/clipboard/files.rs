@@ -203,13 +203,15 @@ fn read_picture(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
 }
 
 fn is_animated(bytes: &[u8], format: image::ImageFormat) -> bool {
-    let head = &bytes[..bytes.len().min(4096)];
-    let marker: &[u8] = match format {
-        image::ImageFormat::Png => b"acTL",
-        image::ImageFormat::WebP => b"ANIM",
-        _ => return false,
-    };
-    head.windows(marker.len()).any(|window| window == marker)
+    use image::codecs::{png::PngDecoder, webp::WebPDecoder};
+    let reader = std::io::Cursor::new(bytes);
+    match format {
+        image::ImageFormat::Png => {
+            PngDecoder::new(reader).is_ok_and(|png| png.is_apng().unwrap_or(false))
+        }
+        image::ImageFormat::WebP => WebPDecoder::new(reader).is_ok_and(|webp| webp.has_animation()),
+        _ => false,
+    }
 }
 
 /// Copy the listed files into a directory of their own, one numbered folder per file so
@@ -290,9 +292,28 @@ fn unlock(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Whether every file of a fresh snapshot is found unchanged in a kept one.
+pub fn same_snapshot(fresh: &Path, kept: &Path) -> std::io::Result<bool> {
+    for folder in std::fs::read_dir(fresh)? {
+        let folder = folder?;
+        for file in std::fs::read_dir(folder.path())? {
+            let file = file?;
+            let twin = kept.join(folder.file_name()).join(file.file_name());
+            if !same_content(&file.path(), &twin)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// Whether two files hold the same bytes.
 pub fn same_content(a: &Path, b: &Path) -> std::io::Result<bool> {
     use std::io::{BufRead, BufReader};
+    // A pipe that took the place of a file would block the open.
+    if !a.metadata()?.is_file() || !b.metadata()?.is_file() {
+        return Ok(false);
+    }
     let (a, b) = (std::fs::File::open(a)?, std::fs::File::open(b)?);
     if a.metadata()?.len() != b.metadata()?.len() {
         return Ok(false);
@@ -448,6 +469,42 @@ mod tests {
     }
 
     #[test]
+    fn an_animation_stays_a_file_however_late_it_is_announced() {
+        let dirs = Dirs::new();
+        let chunk = |kind: &[u8], data: &[u8]| {
+            let mut crc = flate2::Crc::new();
+            crc.update(kind);
+            crc.update(data);
+            let len = (data.len() as u32).to_be_bytes();
+            [&len, kind, data, &crc.sum().to_be_bytes()].concat()
+        };
+        let still = png(8);
+        let (header, rest) = still.split_at(33);
+        let comment = chunk(b"tEXt", &[&b"Comment\0"[..], &[b'x'; 5000]].concat());
+        let animation = chunk(b"acTL", &[0, 0, 0, 1, 0, 0, 0, 0]);
+        let animated = [header, &comment, &animation, rest].concat();
+        let path = dirs.file("Library/Caches/ime/a.png", &animated);
+        assert!(dirs.files(&[&path], 1 << 20).snapshot_dir.is_some());
+        let path = dirs.file(
+            "Library/Caches/ime/b.png",
+            &[header, &comment, rest].concat(),
+        );
+        let capture = dirs.capture(&[&path], 1 << 20);
+        assert!(matches!(capture, Some(FileCapture::Image(_))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_is_never_opened_for_a_comparison() {
+        let dirs = Dirs::new();
+        let file = dirs.file("Documents/a.txt", b"x");
+        let pipe = dirs.root.join("Documents/pipe");
+        let status = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(status.unwrap().success());
+        assert!(!same_content(Path::new(&file), &pipe).unwrap());
+    }
+
+    #[test]
     fn temporary_files_survive_their_source() {
         let dirs = Dirs::new();
         let cached = dirs.file("Library/Caches/ime/note.txt", b"first");
@@ -474,6 +531,10 @@ mod tests {
         let second = dirs.files(&[&copy.to_string_lossy().to_string()], 1 << 20);
         assert!(second.snapshot_dir.is_some() && second.snapshot_dir != first.snapshot_dir);
         assert_eq!(second.identity, first.identity);
+        let (first, second) = (first.snapshot_dir.unwrap(), second.snapshot_dir.unwrap());
+        assert!(same_snapshot(&second, &first).unwrap());
+        std::fs::write(&copy, b"edited").unwrap();
+        assert!(!same_snapshot(&second, &first).unwrap());
     }
 
     #[cfg(unix)]
@@ -628,13 +689,5 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(resolve(&gone)[0].available, None);
-    }
-
-    #[test]
-    fn animated_pictures_stay_files() {
-        let mut bytes = png(8);
-        bytes.splice(33..33, *b"\0\0\0\x08acTL\0\0\0\x02\0\0\0\0\0\0\0\0");
-        assert!(is_animated(&bytes, image::ImageFormat::Png));
-        assert!(!is_animated(&png(8), image::ImageFormat::Png));
     }
 }

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { ItemContextMenu } from "../ItemContextMenu";
@@ -47,6 +47,25 @@ describe("ItemContextMenu for files", () => {
     expect(screen.queryByText("Paste Thumbnail")).not.toBeInTheDocument();
     fireEvent.click(screen.getByText("Open"));
     expect(mockedInvoke).toHaveBeenCalledWith("open_file_item", { id: "file-1" });
+  });
+
+  it("ignores a late answer to an earlier opening", async () => {
+    const answers: ((status: object) => void)[] = [];
+    mockedInvoke.mockImplementation(() => new Promise((resolve) => answers.push(resolve)));
+    render(
+      <ItemContextMenu item={file}>
+        <div>card</div>
+      </ItemContextMenu>,
+    );
+    fireEvent.contextMenu(screen.getByText("card"));
+    fireEvent.keyDown(await screen.findByRole("menu"), { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    fireEvent.contextMenu(screen.getByText("card"));
+    await waitFor(() => expect(answers).toHaveLength(2));
+    const status = { total: 1, has_thumbnail: true };
+    await act(async () => answers[1]({ ...status, missing: 0 }));
+    await act(async () => answers[0]({ ...status, missing: 1 }));
+    expect(screen.queryByText("Paste Thumbnail")).not.toBeInTheDocument();
   });
 
   it("offers the thumbnail once the file is gone", async () => {

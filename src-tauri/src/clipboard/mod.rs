@@ -140,14 +140,16 @@ fn encode_png(img: &image::DynamicImage) -> Result<Vec<u8>, String> {
 pub struct ImageAnalysis {
     pub thumbnail: Option<Vec<u8>>,
     /// Equal for equal pixels: one picture can arrive as a PNG from a screenshot tool
-    /// and again as a file from a syncing input method.
+    /// and again as a file from a syncing input method. None as well for more than 8 bits
+    /// per channel, where comparing 8 would mistake different pictures for the same one.
     pub pixel_hash: Option<String>,
 }
 
-pub fn analyze_image(image_data: &[u8]) -> ImageAnalysis {
-    let Ok(img) = decode_image(image_data, THUMBNAIL_MAX_PIXELS, THUMBNAIL_MAX_ALLOC) else {
-        return ImageAnalysis::default();
-    };
+fn pixel_hash(img: &image::DynamicImage) -> Option<String> {
+    let color = img.color();
+    if color.bytes_per_pixel() > color.channel_count() {
+        return None;
+    }
     let mut hasher = Sha256::new();
     hasher.update(b"recopy-pixels-v1");
     hasher.update(img.width().to_le_bytes());
@@ -156,8 +158,15 @@ pub fn analyze_image(image_data: &[u8]) -> ImageAnalysis {
         Some(pixels) => hasher.update(pixels.as_raw()),
         None => hasher.update(img.to_rgba8().as_raw()),
     }
+    Some(bytes_to_lower_hex(&hasher.finalize()))
+}
+
+pub fn analyze_image(image_data: &[u8]) -> ImageAnalysis {
+    let Ok(img) = decode_image(image_data, THUMBNAIL_MAX_PIXELS, THUMBNAIL_MAX_ALLOC) else {
+        return ImageAnalysis::default();
+    };
     ImageAnalysis {
-        pixel_hash: Some(bytes_to_lower_hex(&hasher.finalize())),
+        pixel_hash: pixel_hash(&img),
         thumbnail: shrink(img, THUMBNAIL_EDGE).ok(),
     }
 }
@@ -319,6 +328,12 @@ mod tests {
         assert_eq!(png, encode(1, image::ImageFormat::Bmp));
         assert_ne!(png, encode(2, image::ImageFormat::Png));
         assert!(analyze_image(b"P6\n6000 6000\n255\n").pixel_hash.is_none());
+        let mut deep = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba16(2, 2)
+            .write_to(&mut deep, image::ImageFormat::Png)
+            .unwrap();
+        let deep = analyze_image(deep.get_ref());
+        assert!(deep.pixel_hash.is_none() && deep.thumbnail.is_some());
     }
 
     #[test]

@@ -1123,6 +1123,10 @@ async fn store_captured(
     let hash =
         clip_util::content_identity(content_type.as_str(), &content, rich_content.as_deref());
 
+    if let Some(fresh) = files.as_ref().and_then(|files| files.snapshot_dir.as_ref()) {
+        file_cmd::release_edited_copies(&db.0, &hash, fresh).await?;
+    }
+
     // Dedup check
     if let Some(existing_id) = queries::find_and_bump_by_hash(&db.0, &hash)
         .await

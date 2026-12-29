@@ -72,6 +72,33 @@ describe("FilePreview", () => {
     expect(screen.getByText("/tmp/gone.pdf")).toBeInTheDocument();
   });
 
+  it("does not call a folder empty that was not read to the end", () => {
+    const folder = (total: number | null) =>
+      detail({ mode: "list", kind: "folder", entries: { items: [], total } });
+    const { unmount } = show(folder(0));
+    expect(screen.getByText("Empty folder")).toBeInTheDocument();
+    unmount();
+    show(folder(null));
+    expect(screen.queryByText("Empty folder")).not.toBeInTheDocument();
+  });
+
+  it("shows every column of a table and says when rows are left out", () => {
+    const table = (rows: number, truncated = false) => {
+      const content = "a,b\n" + "1,2,3\n".repeat(rows);
+      return detail({ mode: "table", kind: "text", text: { ...text(content), truncated } });
+    };
+    const notices = () => screen.queryAllByText("Only the beginning is shown").length;
+    const { container, rerender } = show(table(500));
+    expect(container.querySelectorAll("th")).toHaveLength(3);
+    expect(container.querySelectorAll("tbody tr:first-child td")).toHaveLength(3);
+    expect(notices()).toBe(0);
+    rerender(<FilePreview detail={table(501)} closing={false} />);
+    expect(container.querySelectorAll("tbody tr")).toHaveLength(500);
+    expect(notices()).toBe(1);
+    rerender(<FilePreview detail={table(501, true)} closing={false} />);
+    expect(notices()).toBe(1);
+  });
+
   it("lists entries with what is missing or left out", () => {
     const entry = { kind: "text" as const, size: 5, missing: false };
     show(

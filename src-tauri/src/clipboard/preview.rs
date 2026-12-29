@@ -5,7 +5,7 @@ use super::file_kind::{FileKind, classify, classify_name, is_pdf, is_special, ty
 use super::files::{ResolvedFile, base_name, resolve};
 use crate::db::queries::FileLocation;
 use serde::{Deserialize, Serialize};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 const MAX_TEXT_BYTES: u64 = 256 * 1024;
@@ -13,8 +13,8 @@ const MAX_TEXT_LINES: usize = 2000;
 const MAX_ENTRIES: usize = 300;
 /// A folder can hold millions of files; past this many the rest go uncounted.
 const MAX_FOLDER_SCAN: usize = 10_000;
-/// Compressed tarballs have no index: listing one means unpacking it, up to this much.
-const MAX_UNPACKED_BYTES: u64 = 64 * 1024 * 1024;
+/// Tarballs have no index: listing one means reading through it, up to this much.
+const MAX_TAR_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -257,15 +257,47 @@ fn list_folder(path: &Path, limit: usize) -> std::io::Result<Entries> {
     Ok(Entries { items, total })
 }
 
+/// Fails after `left` bytes. Skipping by seeking is free.
+struct Budget<R> {
+    inner: R,
+    left: u64,
+}
+
+impl<R: Read> Read for Budget<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if self.left == 0 {
+            return Err(std::io::Error::other("too much to read for a preview"));
+        }
+        let wanted = buffer.len().min(self.left.try_into().unwrap_or(usize::MAX));
+        let read = self.inner.read(&mut buffer[..wanted])?;
+        self.left -= read as u64;
+        Ok(read)
+    }
+}
+
+impl<R: Seek> Seek for Budget<R> {
+    fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(position)
+    }
+}
+
 /// None for formats we cannot list (7z, rar...) and damaged archives.
 fn list_archive(path: &Path) -> Option<Entries> {
     let name = path.file_name()?.to_string_lossy().to_lowercase();
     let file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
     if name.ends_with(".tar") {
-        // Seeking skips the contents, which may be many gigabytes.
+        // Seeking skips the contents, which may be many gigabytes; the budget is for long
+        // names and attributes, which are read into memory whatever their size.
+        let file = Budget {
+            inner: file,
+            left: MAX_TAR_BYTES,
+        };
         list_tar(tar::Archive::new(file).entries_with_seek().ok()?)
     } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
-        let unpacked = flate2::read::GzDecoder::new(file).take(MAX_UNPACKED_BYTES);
+        let unpacked = Budget {
+            inner: flate2::read::GzDecoder::new(file),
+            left: MAX_TAR_BYTES,
+        };
         list_tar(tar::Archive::new(unpacked).entries().ok()?)
     } else {
         list_zip(file)
@@ -286,7 +318,7 @@ fn archive_entry(name: String, is_dir: bool, size: u64) -> Entry {
     }
 }
 
-fn list_zip(reader: impl Read + std::io::Seek) -> Option<Entries> {
+fn list_zip(reader: impl Read + Seek) -> Option<Entries> {
     let mut archive = zip::ZipArchive::new(reader).ok()?;
     let mut items = Vec::new();
     let mut raw_names = Vec::new();
@@ -297,10 +329,11 @@ fn list_zip(reader: impl Read + std::io::Seek) -> Option<Entries> {
     }
     // Names carry no reliable encoding: Windows tools write the local code page. Judge
     // all of them together, since a single short name gives a detector little to go by.
-    let (names, _) = super::text::decode(&raw_names.join(&b'\n'));
-    for (item, name) in items.iter_mut().zip(names.split('\n')) {
+    let encoding = super::text::detect(&raw_names.join(&b'\n'));
+    for (item, name) in items.iter_mut().zip(&raw_names) {
         let is_dir = item.kind == FileKind::Folder;
-        *item = archive_entry(name.to_string(), is_dir, item.size.unwrap_or(0));
+        let name = encoding.decode(name).0.into_owned();
+        *item = archive_entry(name, is_dir, item.size.unwrap_or(0));
     }
     let total = archive.len();
     sort_entries(&mut items);
@@ -519,6 +552,30 @@ mod tests {
         assert_eq!(dir.preview("bad.zip", b"PK").mode, PreviewMode::Info);
     }
 
+    #[test]
+    fn a_tarball_is_not_read_beyond_its_budget() {
+        let mut tar = tar::Builder::new(Vec::new());
+        for (name, size) in [("a.txt", 4096), ("b.txt", 0)] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(size);
+            tar.append_data(&mut header, name, std::io::repeat(0).take(size))
+                .unwrap();
+        }
+        let bytes = tar.into_inner().unwrap();
+        let list = |left| {
+            let inner = std::io::Cursor::new(&bytes);
+            list_tar(
+                tar::Archive::new(Budget { inner, left })
+                    .entries_with_seek()
+                    .unwrap(),
+            )
+        };
+        assert_eq!(list(3000).unwrap().total, Some(2));
+        let partial = list(1000).unwrap();
+        assert_eq!((partial.items.len(), partial.total), (1, None));
+        assert!(list(100).is_none());
+    }
+
     /// Hand-made, because the writer always declares UTF-8 and Windows tools do not.
     fn stored_zip(name: &[u8]) -> Vec<u8> {
         let len = (name.len() as u16).to_le_bytes();
@@ -546,6 +603,8 @@ mod tests {
         let (gbk, _, _) = encoding_rs::GBK.encode(name);
         let preview = dir.preview("a.zip", &stored_zip(&gbk));
         assert_eq!(preview.entries.unwrap().items[0].name, name);
+        let preview = dir.preview("b.zip", &stored_zip(b"first\npart.txt"));
+        assert_eq!(preview.entries.unwrap().items[0].name, "first\npart.txt");
     }
 
     #[test]
