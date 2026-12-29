@@ -26,9 +26,10 @@ assert binary.stat().st_mtime >= max(p.stat().st_mtime for p in inputs), 'Rebuil
 manifest['binary_sha256'] = hashlib.sha256(binary.read_bytes()).hexdigest()
 data = pathlib.Path.home() / 'Library/Application Support' / identifier
 initial_database_exists = (data / 'recopy.db').exists()
+run_count = int(sys.argv[sys.argv.index('--runs') + 1]) if '--runs' in sys.argv else 3
 runs = []
-for index in range(3):
-    for name in ['ready.json', 'complete.json', 'error.json']:
+for index in range(run_count):
+    for name in ['ready.json', 'progress.json', 'complete.json', 'error.json']:
         (data / name).unlink(missing_ok=True)
     with (work / f'native-run-{index}.log').open('w') as log:
         start = time.monotonic()
@@ -37,7 +38,7 @@ for index in range(3):
         ready = None
         final = None
         try:
-            while time.monotonic() - start < 90 and process.poll() is None:
+            while time.monotonic() - start < 60 and process.poll() is None:
                 sample = subprocess.run(['ps', '-p', str(process.pid), '-o', 'rss=', '-o', '%cpu='], capture_output=True, text=True)
                 if sample.returncode == 0 and sample.stdout.strip():
                     rss, cpu = map(float, sample.stdout.split())
@@ -80,6 +81,8 @@ for index in range(3):
         runs.append({'index': index, 'includes_initial_seed': index == 0 and not initial_database_exists, 'ready': ready, 'final': final, 'main_process_samples': samples})
         (work / ('native-results-' + profile + '.json')).write_text(json.dumps({'manifest': manifest, 'runs': runs}, indent=2))
         if final is None or final['payload']['phase'] != 'complete':
+            progress = data / 'progress.json'
+            print('Last stage:', progress.read_text() if progress.exists() else 'startup')
             raise RuntimeError(f'Fixture failed: inspect native-run-{index}.log and native-results-{profile}.json')
         time.sleep(1)
 print(str(work / ('native-results-' + profile + '.json')))
