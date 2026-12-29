@@ -1,5 +1,9 @@
+pub mod file_kind;
+pub mod files;
+pub mod preview;
 pub mod resources;
 pub mod storage;
+pub mod text;
 
 use sha2::{Digest, Sha256};
 use std::io::Cursor;
@@ -8,7 +12,9 @@ use std::io::Cursor;
 pub const DEFAULT_MAX_ITEM_SIZE_MB: usize = 10;
 
 /// Thumbnail max edge in pixels.
-const THUMBNAIL_EDGE: u32 = 400;
+pub const THUMBNAIL_EDGE: u32 = 400;
+const THUMBNAIL_MAX_PIXELS: u64 = 32_000_000;
+const THUMBNAIL_MAX_ALLOC: u64 = 128 * 1024 * 1024;
 
 /// Legacy identity used only for verified compatibility lookup.
 pub fn compute_hash(data: &[u8]) -> String {
@@ -55,10 +61,13 @@ pub fn exceeds_size_limit(size: usize, limit_mb: usize) -> bool {
     size > limit_mb.saturating_mul(1024 * 1024)
 }
 
-/// Generate a thumbnail from image bytes.
-/// Bounds both dimensions to THUMBNAIL_EDGE while maintaining aspect ratio.
-/// Output format is PNG.
-pub fn generate_thumbnail(image_data: &[u8]) -> Result<Vec<u8>, String> {
+/// Decode an image the way it is meant to be seen: camera orientation applied.
+/// Rejects anything above the given budget before touching its pixels.
+fn decode_image(
+    image_data: &[u8],
+    max_pixels: u64,
+    max_alloc: u64,
+) -> Result<image::DynamicImage, String> {
     use image::ImageDecoder;
     let mut reader = image::ImageReader::new(Cursor::new(image_data))
         .with_guessed_format()
@@ -66,45 +75,128 @@ pub fn generate_thumbnail(image_data: &[u8]) -> Result<Vec<u8>, String> {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(32768);
     limits.max_image_height = Some(32768);
-    limits.max_alloc = Some(128 * 1024 * 1024);
+    limits.max_alloc = Some(max_alloc);
     reader.limits(limits.clone());
     let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
     let (width, height) = decoder.dimensions();
-    if u64::from(width) * u64::from(height) > 32_000_000
-        || decoder.total_bytes() > 128 * 1024 * 1024
-    {
-        return Err("Image exceeds thumbnail decode budget".into());
+    if u64::from(width) * u64::from(height) > max_pixels || decoder.total_bytes() > max_alloc {
+        return Err("Image exceeds decode budget".into());
     }
     limits
         .reserve(decoder.total_bytes())
         .map_err(|e| e.to_string())?;
     decoder.set_limits(limits).map_err(|e| e.to_string())?;
-    let img = image::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut img = image::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
+    img.apply_orientation(orientation);
+    Ok(img)
+}
 
-    let thumb = if img.width() > THUMBNAIL_EDGE || img.height() > THUMBNAIL_EDGE {
+/// Size as displayed, from the header alone.
+pub fn oriented_dimensions(reader: impl std::io::BufRead + std::io::Seek) -> Option<(u32, u32)> {
+    use image::{ImageDecoder, metadata::Orientation};
+    let mut decoder = image::ImageReader::new(reader)
+        .with_guessed_format()
+        .ok()?
+        .into_decoder()
+        .ok()?;
+    let (width, height) = decoder.dimensions();
+    let swapped = matches!(
+        decoder.orientation(),
+        Ok(Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH)
+    );
+    Some(if swapped {
+        (height, width)
+    } else {
+        (width, height)
+    })
+}
+
+pub fn image_file_dimensions(path: &std::path::Path) -> Option<(u32, u32)> {
+    oriented_dimensions(std::io::BufReader::new(std::fs::File::open(path).ok()?))
+}
+
+/// Convert any decodable picture to PNG, the format every paste target accepts.
+pub fn to_png(image_data: &[u8]) -> Result<Vec<u8>, String> {
+    // Pasting happens once per keypress, so it may cost more than a thumbnail.
+    let img = decode_image(image_data, 200_000_000, 1024 * 1024 * 1024)?;
+    encode_png(&img)
+}
+
+fn encode_png(img: &image::DynamicImage) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    img.write_to(&mut Cursor::new(&mut buf), image::ImageFormat::Png)
+        .map_err(|e| format!("Failed to encode PNG: {}", e))?;
+    Ok(buf)
+}
+
+/// What a captured image is decoded for. Both are None beyond the decode budget.
+#[derive(Default)]
+pub struct ImageAnalysis {
+    pub thumbnail: Option<Vec<u8>>,
+    /// Equal for equal pixels: one picture can arrive as a PNG from a screenshot tool
+    /// and again as a file from a syncing input method.
+    pub pixel_hash: Option<String>,
+}
+
+pub fn analyze_image(image_data: &[u8]) -> ImageAnalysis {
+    let Ok(img) = decode_image(image_data, THUMBNAIL_MAX_PIXELS, THUMBNAIL_MAX_ALLOC) else {
+        return ImageAnalysis::default();
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(b"recopy-pixels-v1");
+    hasher.update(img.width().to_le_bytes());
+    hasher.update(img.height().to_le_bytes());
+    match img.as_rgba8() {
+        Some(pixels) => hasher.update(pixels.as_raw()),
+        None => hasher.update(img.to_rgba8().as_raw()),
+    }
+    ImageAnalysis {
+        pixel_hash: Some(bytes_to_lower_hex(&hasher.finalize())),
+        thumbnail: shrink(img, THUMBNAIL_EDGE).ok(),
+    }
+}
+
+/// Generate a thumbnail from image bytes.
+/// Bounds both dimensions to THUMBNAIL_EDGE while maintaining aspect ratio.
+/// Output format is PNG.
+pub fn generate_thumbnail(image_data: &[u8]) -> Result<Vec<u8>, String> {
+    let img = decode_image(image_data, THUMBNAIL_MAX_PIXELS, THUMBNAIL_MAX_ALLOC)?;
+    shrink(img, THUMBNAIL_EDGE)
+}
+
+/// Scale a PNG down to `edge` if it is larger than that.
+fn bound_png(png: Vec<u8>, edge: u32) -> Result<Vec<u8>, String> {
+    match oriented_dimensions(Cursor::new(&png)) {
+        Some((width, height)) if width.max(height) > edge => {
+            let img = decode_image(&png, THUMBNAIL_MAX_PIXELS, THUMBNAIL_MAX_ALLOC)?;
+            shrink(img, edge)
+        }
+        _ => Ok(png),
+    }
+}
+
+fn shrink(img: image::DynamicImage, edge: u32) -> Result<Vec<u8>, String> {
+    let thumb = if img.width() > edge || img.height() > edge {
         // Lanczos over a full screenshot takes longer than decoding it. Averaging down to
         // twice the target first leaves it a fraction of the pixels at the same quality.
-        let coarse = THUMBNAIL_EDGE * 2;
+        let coarse = edge * 2;
         let img = if img.width() > coarse * 2 || img.height() > coarse * 2 {
             img.thumbnail(coarse, coarse)
         } else {
             img
         };
-        img.resize(
-            THUMBNAIL_EDGE,
-            THUMBNAIL_EDGE,
-            image::imageops::FilterType::Lanczos3,
-        )
+        img.resize(edge, edge, image::imageops::FilterType::Lanczos3)
     } else {
         img
     };
 
-    let mut buf = Vec::new();
-    thumb
-        .write_to(&mut Cursor::new(&mut buf), image::ImageFormat::Png)
-        .map_err(|e| format!("Failed to encode thumbnail: {}", e))?;
-
-    Ok(buf)
+    encode_png(&thumb)
 }
 
 /// Save original image to filesystem.
@@ -189,6 +281,44 @@ mod tests {
         // 25M RGB16 pixels pass the pixel ceiling but exceed the output-byte budget.
         let error = generate_thumbnail(b"P6\n5000 5000\n65535\n").unwrap_err();
         assert!(error.contains("budget"), "{error}");
+    }
+
+    /// A JPEG whose EXIF block says "rotate 90 degrees", as phones write for portraits.
+    fn portrait_jpeg() -> Vec<u8> {
+        let mut jpeg = Cursor::new(Vec::new());
+        image::RgbImage::new(40, 20)
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        let mut bytes = jpeg.into_inner();
+        let exif = b"\xff\xe1\x00\x22Exif\0\0MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+        bytes.splice(2..2, exif.iter().copied());
+        bytes
+    }
+
+    #[test]
+    fn camera_orientation_is_applied() {
+        let jpeg = portrait_jpeg();
+        assert_eq!(oriented_dimensions(Cursor::new(&jpeg)), Some((20, 40)));
+        for png in [generate_thumbnail(&jpeg).unwrap(), to_png(&jpeg).unwrap()] {
+            let decoded = image::load_from_memory(&png).unwrap();
+            assert_eq!((decoded.width(), decoded.height()), (20, 40));
+        }
+    }
+
+    #[test]
+    fn pixel_identity_ignores_the_container_but_not_the_picture() {
+        let encode = |seed: u8, format| {
+            let mut bytes = Cursor::new(Vec::new());
+            image::RgbImage::from_fn(9, 5, |x, y| image::Rgb([x as u8, y as u8, seed]))
+                .write_to(&mut bytes, format)
+                .unwrap();
+            analyze_image(&bytes.into_inner()).pixel_hash
+        };
+        let png = encode(1, image::ImageFormat::Png);
+        assert!(png.is_some());
+        assert_eq!(png, encode(1, image::ImageFormat::Bmp));
+        assert_ne!(png, encode(2, image::ImageFormat::Png));
+        assert!(analyze_image(b"P6\n6000 6000\n255\n").pixel_hash.is_none());
     }
 
     #[test]

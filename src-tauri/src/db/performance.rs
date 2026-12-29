@@ -23,6 +23,7 @@ async fn search_cost_baseline() {
             source_app_name: "Synthetic".into(),
             content_size: text.len() as i64,
             content_hash: "benchmark".into(),
+            extras: Default::default(),
         };
         let start = Instant::now();
         for _ in 0..rows {

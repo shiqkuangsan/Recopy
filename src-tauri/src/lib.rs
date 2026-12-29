@@ -3,7 +3,8 @@ mod commands;
 mod db;
 mod platform;
 
-use commands::clipboard as clip_cmd;
+use commands::clipboard::{self as clip_cmd, CapturedClipboard};
+use commands::files as file_cmd;
 use db::models::ContentType;
 use std::{
     collections::VecDeque,
@@ -150,11 +151,16 @@ pub fn run() {
             clip_cmd::get_clipboard_items,
             clip_cmd::get_clipboard_item,
             clip_cmd::search_clipboard_items,
-            clip_cmd::get_thumbnail,
+            file_cmd::get_thumbnail,
+            file_cmd::get_preview_picture,
+            file_cmd::get_file_status,
+            file_cmd::open_file_item,
+            file_cmd::reveal_file_item,
             clip_cmd::get_item_detail,
             clip_cmd::delete_clipboard_item,
             clip_cmd::paste_clipboard_item,
             clip_cmd::paste_as_plain_text,
+            clip_cmd::paste_thumbnail,
             clip_cmd::copy_text_to_clipboard,
             clip_cmd::toggle_favorite,
             clip_cmd::set_note_title,
@@ -172,7 +178,6 @@ pub fn run() {
             clip_cmd::hide_preview_window,
             clip_cmd::animate_close_preview,
             clip_cmd::get_current_preview,
-            clip_cmd::read_file_preview,
             clip_cmd::hide_window,
             clip_cmd::quit_app,
             clip_cmd::show_copy_hud,
@@ -292,7 +297,7 @@ pub fn run() {
                         result => log::warn!("Startup staging cleanup failed: {:?}", result),
                     }
                 }
-                commands::clipboard::cleanup_orphan_images(&app_handle_ret).await;
+                commands::clipboard::cleanup_orphan_files(&app_handle_ret).await;
                 async {
                     let pool = match app_handle_ret.try_state::<db::DbPool>() {
                         Some(p) => p,
@@ -321,8 +326,8 @@ pub fn run() {
                         .and_then(|v| v.parse::<i64>().ok())
                         .unwrap_or(1000);
 
-                    // Collect image paths before deleting rows
-                    let image_paths = db::queries::get_retention_overflow_image_paths(
+                    // Read before the rows that name them are gone
+                    let owned = db::queries::get_retention_overflow_owned_paths(
                         &pool.0, &policy, days, count,
                     )
                     .await
@@ -332,8 +337,8 @@ pub fn run() {
                         Ok(deleted) if deleted > 0 => {
                             log::info!("Startup retention cleanup: removed {} items", deleted);
                             let _ = app_handle_ret.emit("clipboard-changed", serde_json::json!({}));
-                            for path in image_paths {
-                                let _ = tokio::fs::remove_file(&path).await;
+                            for path in owned {
+                                clipboard::storage::remove_owned(path.as_ref());
                             }
                         }
                         Err(e) => log::warn!("Startup retention cleanup failed: {}", e),
@@ -659,6 +664,7 @@ pub fn hide_main_window(app: &tauri::AppHandle) {
 
 /// Hide the preview and park its poll loop; the next show wakes it.
 pub fn hide_preview(app: &tauri::AppHandle) {
+    clip_cmd::next_preview_request();
     platform::platform_hide_preview(app);
     if let Some(state) = app.try_state::<db::models::PreviewState>() {
         state.close();
@@ -1087,6 +1093,15 @@ async fn maintain_storage(app: &tauri::AppHandle) {
     let Some(pool) = app.try_state::<db::DbPool>() else {
         return;
     };
+    let classify = |name: &str| clipboard::file_kind::classify_name(name).as_str();
+    match db::queries::backfill_file_kinds(&pool.0, classify).await {
+        Ok(0) => {}
+        Ok(filled) => {
+            log::info!("Classified {} older file items", filled);
+            let _ = app.emit("clipboard-changed", serde_json::json!({}));
+        }
+        Err(e) => log::warn!("Classifying older file items failed: {}", e),
+    }
     let moved = match db::queries::move_inline_thumbnails(&pool.0).await {
         Ok(moved) => moved,
         Err(e) => {
@@ -1145,27 +1160,14 @@ async fn handle_clipboard_event(app: &tauri::AppHandle) {
     }
 
     // Determine content type and read clipboard
-    let (content_type, content, plain_text, rich_content, file_path, file_name) =
-        match extract_clipboard_content(app).await {
-            Some(data) => data,
-            None => return,
-        };
+    let Some(captured) = extract_clipboard_content(app).await else {
+        return;
+    };
 
-    log::info!("Clipboard changed: type={}", content_type.as_str());
+    log::info!("Clipboard changed: type={}", captured.content_type.as_str());
 
     // Process and store
-    let result = clip_cmd::process_clipboard_change(
-        app,
-        content_type,
-        content,
-        plain_text,
-        rich_content,
-        file_path,
-        file_name,
-        String::new(), // source_app - TODO: M1-8
-        String::new(), // source_app_name - TODO: M1-8
-    )
-    .await;
+    let result = clip_cmd::process_clipboard_change(app, captured).await;
 
     match result {
         Ok(Some(id)) => {
@@ -1175,16 +1177,6 @@ async fn handle_clipboard_event(app: &tauri::AppHandle) {
         Err(e) => log::error!("Failed to process clipboard: {}", e),
     }
 }
-
-/// (content_type, content, plain_text, rich_content, file_path, file_name)
-type CapturedClipboard = (
-    ContentType,
-    Vec<u8>,
-    Option<String>,
-    Option<Vec<u8>>,
-    Option<String>,
-    Option<String>,
-);
 
 async fn extract_clipboard_content(app: &tauri::AppHandle) -> Option<CapturedClipboard> {
     let max_size_mb = cached_setting(
@@ -1215,37 +1207,30 @@ async fn extract_clipboard_content(app: &tauri::AppHandle) -> Option<CapturedCli
 fn read_clipboard_content(app: &tauri::AppHandle, max_size_mb: usize) -> Option<CapturedClipboard> {
     use tauri::async_runtime::block_on;
 
+    let max_bytes = max_size_mb.saturating_mul(1024 * 1024);
+
     // Try files first
-    if let Ok(true) = block_on(tauri_plugin_clipboard_x::has_files())
-        && let Ok(file_result) = block_on(tauri_plugin_clipboard_x::read_files())
-        && let Some(first) = file_result.paths.first()
-    {
-        let path = std::path::Path::new(first);
-
-        // Skip directories
-        if path.is_dir() {
-            log::info!("Skipping directory: {}", first);
-            return None;
-        }
-
-        // Skip files larger than size limit
-        if let Ok(meta) = std::fs::metadata(path)
-            && clipboard::exceeds_size_limit(meta.len() as usize, max_size_mb)
-        {
-            log::info!("Skipping large file: {} ({}B)", first, meta.len());
-            return None;
-        }
-
-        let file_name = path.file_name().map(|n| n.to_string_lossy().to_string());
-        let content = first.as_bytes().to_vec();
-        return Some((
-            ContentType::File,
-            content,
-            Some(first.clone()),
-            None,
-            Some(first.clone()),
-            file_name,
-        ));
+    let paths = clipboard::files::read_clipboard_paths();
+    if !paths.is_empty() {
+        use clipboard::files::FileCapture;
+        let data_dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|e| log::warn!("Failed to locate app data: {}", e))
+            .ok()?;
+        // Nothing worth keeping means nothing at all: next to its path, the clipboard only
+        // holds the file's name and icon.
+        return match clipboard::files::capture(paths, &data_dir, max_bytes as u64)? {
+            FileCapture::Image(bytes) => Some(CapturedClipboard::new(
+                ContentType::Image,
+                bytes,
+                String::new(),
+            )),
+            FileCapture::Files(files) => Some(CapturedClipboard {
+                files: Some(files.clone()),
+                ..CapturedClipboard::new(ContentType::File, files.identity, files.paths.join("\n"))
+            }),
+        };
     }
 
     // The plugin writes PNGs to disk. Own a per-capture directory and reclaim it
@@ -1258,7 +1243,7 @@ fn read_clipboard_content(app: &tauri::AppHandle, max_size_mb: usize) -> Option<
             .and_then(|data_dir| {
                 clipboard::storage::read_staged_image(
                     &data_dir.join("capture-staging"),
-                    max_size_mb.saturating_mul(1024 * 1024),
+                    max_bytes,
                     |directory| {
                         block_on(tauri_plugin_clipboard_x::read_image(
                             app.clone(),
@@ -1269,7 +1254,13 @@ fn read_clipboard_content(app: &tauri::AppHandle, max_size_mb: usize) -> Option<
                 )
             });
         match captured {
-            Ok(Some(bytes)) => return Some((ContentType::Image, bytes, None, None, None, None)),
+            Ok(Some(bytes)) => {
+                return Some(CapturedClipboard::new(
+                    ContentType::Image,
+                    bytes,
+                    String::new(),
+                ));
+            }
             Ok(None) => {
                 log::info!("Skipping image exceeding configured size limit");
                 return None;
@@ -1283,16 +1274,10 @@ fn read_clipboard_content(app: &tauri::AppHandle, max_size_mb: usize) -> Option<
         && let Ok(html) = block_on(tauri_plugin_clipboard_x::read_html())
     {
         let plain = block_on(tauri_plugin_clipboard_x::read_text()).unwrap_or_default();
-        let html_bytes = html.as_bytes().to_vec();
-        let content_bytes = plain.as_bytes().to_vec();
-        return Some((
-            ContentType::RichText,
-            content_bytes,
-            Some(plain),
-            Some(html_bytes),
-            None,
-            None,
-        ));
+        return Some(CapturedClipboard {
+            rich_content: Some(html.into_bytes()),
+            ..CapturedClipboard::new(ContentType::RichText, plain.as_bytes().to_vec(), plain)
+        });
     }
 
     // Try text-based content: link (pure URL) or plain text
@@ -1305,27 +1290,19 @@ fn read_clipboard_content(app: &tauri::AppHandle, max_size_mb: usize) -> Option<
             if let Ok(parsed) = url::Url::parse(trimmed)
                 && matches!(parsed.scheme(), "http" | "https")
             {
-                let content = trimmed.as_bytes().to_vec();
-                return Some((
+                return Some(CapturedClipboard::new(
                     ContentType::Link,
-                    content,
-                    Some(trimmed.to_string()),
-                    None,
-                    None,
-                    None,
+                    trimmed.as_bytes().to_vec(),
+                    trimmed.to_string(),
                 ));
             }
         }
         // Fall through to plain text
         if !text.is_empty() {
-            let content = text.as_bytes().to_vec();
-            return Some((
+            return Some(CapturedClipboard::new(
                 ContentType::PlainText,
-                content,
-                Some(text),
-                None,
-                None,
-                None,
+                text.as_bytes().to_vec(),
+                text,
             ));
         }
     }

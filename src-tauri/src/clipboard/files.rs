@@ -1,0 +1,475 @@
+//! Files on the clipboard: which to keep, which to copy because their source is about to
+//! disappear, and where to find them again.
+
+use super::file_kind::{FileKind, classify};
+use crate::db::queries::FileLocation;
+use sha2::{Digest, Sha256};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+
+/// Directory below app data that holds copies of temporary files.
+pub const SNAPSHOT_ROOT: &str = "files";
+
+/// Error of any command that needs a file nobody has anymore; the panel explains it.
+pub const SOURCE_MISSING: &str = "source_missing";
+
+/// Paths on the clipboard, or an empty list. Reads the pasteboard directly: the plugin's
+/// `read_files` walks every copied folder to add up a size nobody uses.
+pub fn read_clipboard_paths() -> Vec<String> {
+    use clipboard_rs::{Clipboard, ClipboardContext, ContentFormat};
+    let Ok(context) = ClipboardContext::new() else {
+        return Vec::new();
+    };
+    if !context.has(ContentFormat::Files) {
+        return Vec::new();
+    }
+    let paths = context.get_files().unwrap_or_default();
+    paths
+        .into_iter()
+        .map(|path| match path.strip_prefix("file://") {
+            Some(stripped) => stripped.to_string(),
+            None => path,
+        })
+        .collect()
+}
+
+fn has_components(path: &Path, wanted: &[&str]) -> bool {
+    let parts: Vec<_> = path
+        .components()
+        .filter_map(|part| match part {
+            Component::Normal(name) => name.to_str(),
+            _ => None,
+        })
+        .collect();
+    parts.windows(wanted.len()).any(|window| {
+        window
+            .iter()
+            .zip(wanted)
+            .all(|(part, want)| part.eq_ignore_ascii_case(want))
+    })
+}
+
+/// Places whose content is cleaned up behind the user's back: caches, temp directories
+/// and Universal Clipboard. Synced input methods and phones hand files over through these.
+pub fn is_temporary(path: &Path) -> bool {
+    path.starts_with("/tmp")
+        || path.starts_with("/private/tmp")
+        || path.starts_with("/var/folders")
+        || path.starts_with("/private/var/folders")
+        || has_components(path, &["Library", "Caches"])
+        || has_components(path, &["shared-pasteboard", "items"])
+        || has_components(path, &["AppData", "Local", "Temp"])
+        || (has_components(path, &["AppData"])
+            && (has_components(path, &["Cache"]) || has_components(path, &["INetCache"])))
+}
+
+/// An empty file inside another app's private data is a promise that app has not kept
+/// (yet), not something the user copied. Empty files elsewhere are real.
+fn is_placeholder(path: &Path, size: u64) -> bool {
+    let synced = has_components(path, &["Library", "Mobile Documents"])
+        || has_components(path, &["Library", "CloudStorage"]);
+    size == 0
+        && !synced
+        && (is_temporary(path)
+            || has_components(path, &["Library"])
+            || has_components(path, &["AppData"]))
+}
+
+/// What to store for a file copy.
+#[derive(Debug)]
+pub enum FileCapture {
+    /// A lone temporary picture: kept as an image, like a screenshot.
+    Image(Vec<u8>),
+    Files(CapturedFiles),
+}
+
+#[derive(Debug, Clone)]
+pub struct CapturedFiles {
+    pub paths: Vec<String>,
+    pub kind: FileKind,
+    /// Total bytes of the regular files; folders are not walked.
+    pub size: u64,
+    pub snapshot_dir: Option<PathBuf>,
+    /// Dedup key: the paths, or the content for files that were copied.
+    pub identity: Vec<u8>,
+}
+
+impl CapturedFiles {
+    pub fn file_name(&self) -> String {
+        base_name(&self.paths[0])
+    }
+
+    /// Only stored for several files; one path already has its own column.
+    pub fn paths_json(&self) -> Option<String> {
+        (self.paths.len() > 1).then(|| serde_json::to_string(&self.paths).unwrap_or_default())
+    }
+}
+
+pub fn base_name(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.to_string())
+}
+
+/// Decide what to keep of the copied files. `max_bytes` limits what Recopy stores itself;
+/// a plain reference costs nothing, so it has no size limit. Run on a blocking worker.
+pub fn capture(paths: Vec<String>, app_data: &Path, max_bytes: u64) -> Option<FileCapture> {
+    let mut files = Vec::new();
+    for path in paths {
+        let Ok(meta) = std::fs::metadata(&path).or_else(|_| std::fs::symlink_metadata(&path))
+        else {
+            log::info!("Skipping a copied file that no longer exists");
+            continue;
+        };
+        if meta.is_file() && is_placeholder(Path::new(&path), meta.len()) {
+            log::info!("Skipping an empty placeholder file");
+            continue;
+        }
+        files.push((path, meta));
+    }
+
+    if let [(path, meta)] = files.as_slice()
+        && meta.is_file()
+        && meta.len() <= max_bytes
+        && is_temporary(Path::new(path))
+        && let Some(bytes) = read_picture(Path::new(path), max_bytes)
+    {
+        return Some(FileCapture::Image(bytes));
+    }
+
+    let kind = match files.as_slice() {
+        [] => return None,
+        [(path, _)] => classify(Path::new(path)),
+        _ => FileKind::Multiple,
+    };
+    let size = files
+        .iter()
+        .filter(|(_, meta)| meta.is_file())
+        .map(|(_, meta)| meta.len())
+        .sum();
+    let temporary: Vec<usize> = files
+        .iter()
+        .enumerate()
+        .filter(|(_, (path, meta))| meta.is_file() && is_temporary(Path::new(path)))
+        .map(|(index, _)| index)
+        .collect();
+    let snapshot_bytes: u64 = temporary.iter().map(|&index| files[index].1.len()).sum();
+    let paths: Vec<String> = files.into_iter().map(|(path, _)| path).collect();
+
+    let mut captured = CapturedFiles {
+        identity: paths.join("\0").into_bytes(),
+        paths,
+        kind,
+        size,
+        snapshot_dir: None,
+    };
+    if !temporary.is_empty() && snapshot_bytes <= max_bytes {
+        match snapshot(app_data, &captured.paths, &temporary, max_bytes) {
+            Ok((dir, identity)) => {
+                captured.snapshot_dir = Some(dir);
+                captured.identity = identity;
+            }
+            Err(error) => log::warn!("Failed to keep temporary files: {}", error),
+        }
+    }
+    Some(FileCapture::Files(captured))
+}
+
+/// The bytes of a still picture that can be stored and pasted as an image. Animations and
+/// formats we cannot decode stay files, which keeps them intact.
+fn read_picture(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    use image::ImageFormat::{Bmp, Jpeg, Png, Tiff, WebP};
+    let bytes = super::resources::read_thumbnail_file(path, max_bytes).ok()?;
+    let format = image::guess_format(&bytes).ok()?;
+    if !matches!(format, Bmp | Jpeg | Png | Tiff | WebP) || is_animated(&bytes, format) {
+        return None;
+    }
+    // A readable header is enough here; oversized pictures are still worth keeping.
+    super::oriented_dimensions(std::io::Cursor::new(&bytes)).map(|_| bytes)
+}
+
+fn is_animated(bytes: &[u8], format: image::ImageFormat) -> bool {
+    let head = &bytes[..bytes.len().min(4096)];
+    let marker: &[u8] = match format {
+        image::ImageFormat::Png => b"acTL",
+        image::ImageFormat::WebP => b"ANIM",
+        _ => return false,
+    };
+    head.windows(marker.len()).any(|window| window == marker)
+}
+
+/// Copy the listed files into a directory of their own, one numbered folder per file so
+/// that equal names cannot collide. Returns it with an identity made from the content.
+fn snapshot(
+    app_data: &Path,
+    paths: &[String],
+    temporary: &[usize],
+    max_bytes: u64,
+) -> Result<(PathBuf, Vec<u8>), String> {
+    let dir = app_data
+        .join(SNAPSHOT_ROOT)
+        .join(chrono::Utc::now().format("%Y-%m").to_string())
+        .join(uuid::Uuid::new_v4().to_string());
+    let copy = || -> std::io::Result<Vec<u8>> {
+        let mut identity = b"snapshot".to_vec();
+        let mut budget = max_bytes;
+        for (index, path) in paths.iter().enumerate() {
+            identity.push(0);
+            if !temporary.contains(&index) {
+                identity.extend_from_slice(path.as_bytes());
+                continue;
+            }
+            let folder = dir.join(index.to_string());
+            std::fs::create_dir_all(&folder)?;
+            let name = base_name(path);
+            let digest = copy_bounded(Path::new(path), &folder.join(&name), &mut budget)?;
+            identity.extend_from_slice(name.as_bytes());
+            identity.push(0);
+            identity.extend_from_slice(&digest);
+        }
+        Ok(identity)
+    };
+    copy()
+        .map(|identity| (dir.clone(), identity))
+        .map_err(|error| {
+            let _ = std::fs::remove_dir_all(&dir);
+            error.to_string()
+        })
+}
+
+/// Copy at most `budget` bytes, even if the file grows meanwhile. Returns its SHA-256.
+fn copy_bounded(from: &Path, to: &Path, budget: &mut u64) -> std::io::Result<Vec<u8>> {
+    let mut source = std::fs::File::open(from)?;
+    let mut target = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let read = source.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(hasher.finalize().to_vec());
+        }
+        *budget = budget
+            .checked_sub(read as u64)
+            .ok_or_else(|| std::io::Error::other("file grew beyond the size limit"))?;
+        hasher.update(&buffer[..read]);
+        target.write_all(&buffer[..read])?;
+    }
+}
+
+/// One file of an item and where it can be read now.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedFile {
+    pub original: String,
+    /// Our copy if there is one (it cannot change or vanish), else the source, else None.
+    pub available: Option<PathBuf>,
+}
+
+/// Look for every file of an item. Touches the disk: run it on a blocking worker, since a
+/// disconnected network volume can take long to answer.
+pub fn resolve(location: &FileLocation) -> Vec<ResolvedFile> {
+    let paths: Vec<String> = location
+        .file_paths
+        .as_deref()
+        .and_then(|json| serde_json::from_str(json).ok())
+        .unwrap_or_else(|| location.file_path.iter().cloned().collect());
+    paths
+        .into_iter()
+        .enumerate()
+        .map(|(index, original)| {
+            let copy = location.snapshot_dir.as_deref().map(|dir| {
+                Path::new(dir)
+                    .join(index.to_string())
+                    .join(base_name(&original))
+            });
+            let available = copy
+                .into_iter()
+                .chain([PathBuf::from(&original)])
+                .find(|path| path.symlink_metadata().is_ok());
+            ResolvedFile {
+                original,
+                available,
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Dirs {
+        root: PathBuf,
+    }
+    impl Dirs {
+        /// The system temp directory counts as temporary itself, so tests for ordinary
+        /// files need a home of their own.
+        fn new() -> Self {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("target")
+                .join(format!("recopy-files-{}", uuid::Uuid::new_v4()));
+            for dir in ["Library/Caches/ime", "Library/Private", "Documents", "data"] {
+                std::fs::create_dir_all(root.join(dir)).unwrap();
+            }
+            Self { root }
+        }
+        fn file(&self, name: &str, bytes: &[u8]) -> String {
+            let path = self.root.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path.to_str().unwrap().to_string()
+        }
+        fn capture(&self, paths: &[&String], max: u64) -> Option<FileCapture> {
+            capture(
+                paths.iter().map(|path| path.to_string()).collect(),
+                &self.root.join("data"),
+                max,
+            )
+        }
+        fn files(&self, paths: &[&String], max: u64) -> CapturedFiles {
+            match self.capture(paths, max) {
+                Some(FileCapture::Files(files)) => files,
+                other => panic!("expected files, got {other:?}"),
+            }
+        }
+    }
+    impl Drop for Dirs {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.root).unwrap();
+        }
+    }
+
+    fn location(files: &CapturedFiles) -> FileLocation {
+        FileLocation {
+            content_type: "file".into(),
+            file_path: Some(files.paths[0].clone()),
+            file_paths: files.paths_json(),
+            snapshot_dir: files
+                .snapshot_dir
+                .as_ref()
+                .map(|dir| dir.to_str().unwrap().to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn png(width: u32) -> Vec<u8> {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(width, 4)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        bytes.into_inner()
+    }
+
+    #[test]
+    fn temporary_places_are_told_from_the_users_own() {
+        for path in [
+            "/Users/me/Library/Caches/WeType/dsclp/mac_1.png",
+            "/Users/me/Library/Group Containers/group.com.apple.coreservices.useractivityd/shared-pasteboard/items/A/x.jpeg",
+            "/private/var/folders/ab/cd/T/shot.png",
+            "/tmp/out.txt",
+        ] {
+            assert!(is_temporary(Path::new(path)), "{path}");
+        }
+        for path in [
+            "/Users/me/Documents/report.pdf",
+            "/Users/me/Projects/Caches/a.png",
+            "/Users/me/Library/Containers/com.tencent.xinWeChat/Data/a.png",
+            "/Users/me/Library/Mobile Documents/com~apple~CloudDocs/a.png",
+            "/tmpfiles/a.txt",
+        ] {
+            assert!(!is_temporary(Path::new(path)), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_temporary_picture_becomes_an_image_and_a_kept_one_stays_a_file() {
+        let dirs = Dirs::new();
+        let bytes = png(8);
+        let cached = dirs.file("Library/Caches/ime/a.png", &bytes);
+        assert!(matches!(
+            dirs.capture(&[&cached], 1 << 20),
+            Some(FileCapture::Image(kept)) if kept == bytes
+        ));
+        let own = dirs.file("Documents/a.png", &bytes);
+        let files = dirs.files(&[&own], 1 << 20);
+        assert_eq!((files.kind, files.snapshot_dir), (FileKind::Image, None));
+        assert_eq!(files.identity, own.as_bytes());
+    }
+
+    #[test]
+    fn temporary_files_survive_their_source() {
+        let dirs = Dirs::new();
+        let cached = dirs.file("Library/Caches/ime/note.txt", b"first");
+        let own = dirs.file("Documents/note.txt", b"mine");
+        let files = dirs.files(&[&cached, &own], 1 << 20);
+        assert_eq!((files.kind, files.size), (FileKind::Multiple, 9));
+
+        std::fs::remove_file(&cached).unwrap();
+        let resolved = resolve(&location(&files));
+        let copy = resolved[0].available.clone().unwrap();
+        assert!(copy.starts_with(files.snapshot_dir.as_ref().unwrap()));
+        assert_eq!(copy.file_name().unwrap(), "note.txt");
+        assert_eq!(std::fs::read(copy).unwrap(), b"first");
+        assert_eq!(resolved[1].available.as_deref(), Some(Path::new(&own)));
+    }
+
+    #[test]
+    fn snapshots_are_identified_by_content_not_by_path() {
+        let dirs = Dirs::new();
+        let path = dirs.file("Library/Caches/ime/out.txt", b"one");
+        let first = dirs.files(&[&path], 1 << 20).identity;
+        assert_eq!(dirs.files(&[&path], 1 << 20).identity, first);
+        dirs.file("Library/Caches/ime/out.txt", b"two");
+        assert_ne!(dirs.files(&[&path], 1 << 20).identity, first);
+    }
+
+    #[test]
+    fn the_size_limit_only_applies_to_what_is_copied() {
+        let dirs = Dirs::new();
+        let cached = dirs.file("Library/Caches/ime/big.bin", &[1; 100]);
+        let own = dirs.file("Documents/big.bin", &[1; 100]);
+        for path in [&cached, &own] {
+            let files = dirs.files(&[path], 10);
+            assert_eq!((files.size, files.snapshot_dir), (100, None));
+        }
+        assert!(!dirs.root.join("data/files").exists());
+    }
+
+    #[test]
+    fn placeholders_are_dropped_but_empty_files_of_the_user_are_kept() {
+        let dirs = Dirs::new();
+        let promise = dirs.file("Library/Private/.uuremote_1", b"");
+        assert!(dirs.capture(&[&promise], 1 << 20).is_none());
+        let empty = dirs.file("Documents/.gitkeep", b"");
+        assert_eq!(dirs.files(&[&promise, &empty], 1 << 20).paths, [empty]);
+        assert!(dirs.capture(&[&"/nowhere/a.txt".to_string()], 1).is_none());
+    }
+
+    #[test]
+    fn folders_are_kept_without_being_walked() {
+        let dirs = Dirs::new();
+        let folder = dirs.root.join("Documents").to_str().unwrap().to_string();
+        let files = dirs.files(&[&folder], 1);
+        assert_eq!((files.kind, files.size), (FileKind::Folder, 0));
+        assert_eq!(files.paths_json(), None);
+    }
+
+    #[test]
+    fn missing_files_resolve_to_nothing() {
+        let gone = FileLocation {
+            file_path: Some("/nowhere/a.txt".into()),
+            ..Default::default()
+        };
+        assert_eq!(resolve(&gone)[0].available, None);
+    }
+
+    #[test]
+    fn animated_pictures_stay_files() {
+        let mut bytes = png(8);
+        bytes.splice(33..33, *b"\0\0\0\x08acTL\0\0\0\x02\0\0\0\0\0\0\0\0");
+        assert!(is_animated(&bytes, image::ImageFormat::Png));
+        assert!(!is_animated(&png(8), image::ImageFormat::Png));
+    }
+}

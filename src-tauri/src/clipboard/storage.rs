@@ -67,11 +67,81 @@ pub fn read_staged_image(
     Ok((bytes.len() <= max_bytes).then_some(bytes))
 }
 
-/// An original is required; thumbnail generation is best effort.
-pub fn prepare_image(app_data: &Path, content: &[u8]) -> Result<(Option<Vec<u8>>, String), String> {
-    let thumbnail = super::generate_thumbnail(content).ok();
-    let path = super::save_original_image(app_data, content, "png")?;
+/// Save a captured image. The original is required; the thumbnail is best effort, drawn
+/// by the operating system when our own decoder gave up on it.
+pub fn store_image(
+    app_data: &Path,
+    content: &[u8],
+    thumbnail: Option<Vec<u8>>,
+) -> Result<(Option<Vec<u8>>, String), String> {
+    let extension = image::guess_format(content)
+        .ok()
+        .and_then(|format| format.extensions_str().first().copied())
+        .unwrap_or("png");
+    let path = super::save_original_image(app_data, content, extension)?;
+    let thumbnail = thumbnail.or_else(|| {
+        super::resources::system_picture(
+            Path::new(&path),
+            super::THUMBNAIL_EDGE,
+            super::file_kind::FileKind::Image,
+        )
+        .ok()
+    });
     Ok((thumbnail, path))
+}
+
+/// Remove a file or snapshot directory that belonged to a deleted item. Best effort.
+pub fn remove_owned(path: &Path) {
+    let result = match std::fs::symlink_metadata(path) {
+        // Only directories snapshot() made: files/{YYYY-MM}/{uuid}. A damaged row must
+        // never turn into a recursive delete somewhere else.
+        Ok(meta) if meta.is_dir() => {
+            if !is_snapshot_dir(path) {
+                log::warn!("Refusing to delete a directory that is not a snapshot");
+                return;
+            }
+            std::fs::remove_dir_all(path)
+        }
+        Ok(_) => std::fs::remove_file(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => Err(error),
+    };
+    if let Err(error) = result {
+        log::warn!("Failed to delete {}: {}", path.display(), error);
+    }
+}
+
+fn is_snapshot_dir(path: &Path) -> bool {
+    let named = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| uuid::Uuid::parse_str(name).is_ok());
+    let root = path.parent().and_then(Path::parent);
+    named && root.and_then(Path::file_name) == Some(super::files::SNAPSHOT_ROOT.as_ref())
+}
+
+/// Delete everything in `images/{month}` and `files/{month}` that no item refers to.
+/// Returns how many entries were removed.
+pub fn remove_orphans(app_data: &Path, known: &std::collections::HashSet<String>) -> usize {
+    let mut removed = 0;
+    for root in ["images", super::files::SNAPSHOT_ROOT] {
+        let Ok(months) = std::fs::read_dir(app_data.join(root)) else {
+            continue;
+        };
+        for month in months.flatten().filter(|entry| entry.path().is_dir()) {
+            let Ok(entries) = std::fs::read_dir(month.path()) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !known.contains(path.to_string_lossy().as_ref()) {
+                    remove_owned(&path);
+                    removed += usize::from(!path.exists());
+                }
+            }
+        }
+    }
+    removed
 }
 
 /// Caller transfers ownership of this newly-created item's original image.
@@ -83,19 +153,17 @@ pub async fn insert_captured_item(
     match crate::db::queries::insert_item(pool, item).await {
         Ok(id) => Ok(id),
         Err(error) => {
-            if let Some(path) = &item.image_path {
+            for path in item.image_path.iter().chain(&item.extras.snapshot_dir) {
                 // A commit error can be ambiguous. Keep the file unless the database
                 // confirms that no committed row references it; startup GC can retry.
                 let referenced: Result<(bool,), _> = sqlx::query_as(
-                    "SELECT EXISTS(SELECT 1 FROM clipboard_items WHERE image_path = ?)",
+                    "SELECT EXISTS(SELECT 1 FROM clipboard_items WHERE image_path = ?1 OR snapshot_dir = ?1)",
                 )
                 .bind(path)
                 .fetch_one(pool)
                 .await;
-                if matches!(referenced, Ok((false,)))
-                    && let Err(cleanup) = tokio::fs::remove_file(path).await
-                {
-                    log::warn!("Failed to clean original after insert failure: {}", cleanup);
+                if matches!(referenced, Ok((false,))) {
+                    remove_owned(Path::new(path));
                 }
             }
             Err(error.to_string())
@@ -214,10 +282,51 @@ mod tests {
     }
 
     #[test]
+    fn only_snapshot_directories_are_removed_recursively() {
+        let root = TestDirectory::new();
+        let id = uuid::Uuid::new_v4().to_string();
+        let snapshot = root.0.join("files/2026-12").join(&id);
+        let foreign = root.0.join("Documents/2026-12").join(&id);
+        for dir in [&snapshot, &foreign] {
+            std::fs::create_dir_all(dir.join("0")).unwrap();
+            std::fs::write(dir.join("0/a.txt"), b"x").unwrap();
+            remove_owned(dir);
+        }
+        assert!(!snapshot.exists());
+        assert!(foreign.join("0/a.txt").exists());
+        remove_owned(&root.0.join("files/2026-12"));
+        assert!(root.0.join("files/2026-12").exists());
+    }
+
+    #[test]
+    fn orphans_are_removed_and_referenced_files_stay() {
+        let root = TestDirectory::new();
+        let entry = |kind: &str| root.0.join(kind).join("2026-12");
+        let ids = [(); 2].map(|_| uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(entry("images")).unwrap();
+        let mut known = std::collections::HashSet::new();
+        for (index, id) in ids.iter().enumerate() {
+            let image = entry("images").join(format!("{id}.png"));
+            let snapshot = entry("files").join(id);
+            std::fs::write(&image, b"x").unwrap();
+            std::fs::create_dir_all(snapshot.join("0")).unwrap();
+            if index == 0 {
+                known.insert(image.to_string_lossy().to_string());
+                known.insert(snapshot.to_string_lossy().to_string());
+            }
+        }
+        assert_eq!(remove_orphans(&root.0, &known), 2);
+        assert!(known.iter().all(|path| Path::new(path).exists()));
+        assert_eq!(remove_orphans(&root.0, &known), 0);
+    }
+
+    #[test]
     fn oversized_thumbnail_header_preserves_original_bytes() {
         let root = TestDirectory::new();
         let bytes = b"P6\n6000 6000\n255\n";
-        let (thumb, path) = prepare_image(&root.0, bytes).unwrap();
+        let analysis = super::super::analyze_image(bytes);
+        assert!(analysis.thumbnail.is_none());
+        let (thumb, path) = store_image(&root.0, bytes, analysis.thumbnail).unwrap();
         assert!(thumb.is_none());
         assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
@@ -227,8 +336,8 @@ mod tests {
         let root = TestDirectory::new();
         let blocker = root.0.join("blocked");
         std::fs::write(&blocker, b"file, not a directory").unwrap();
-        assert!(prepare_image(&blocker, b"bytes").is_err());
-        let (thumb, path) = prepare_image(&root.0, b"unrecognized image bytes").unwrap();
+        assert!(store_image(&blocker, b"bytes", None).is_err());
+        let (thumb, path) = store_image(&root.0, b"unrecognized image bytes", None).unwrap();
         assert!(thumb.is_none());
         assert_eq!(std::fs::read(path).unwrap(), b"unrecognized image bytes");
     }
@@ -252,6 +361,7 @@ mod tests {
             source_app_name: String::new(),
             content_size: 4,
             content_hash: super::super::compute_hash(b"same"),
+            extras: Default::default(),
         };
         let legacy_hash = item.content_hash.clone();
         let legacy_id = queries::insert_item(&pool, &item).await.unwrap();
@@ -338,6 +448,7 @@ mod tests {
             source_app_name: String::new(),
             content_size: 3,
             content_hash: "new-image".into(),
+            extras: Default::default(),
         };
         let saved = make_item();
         insert_captured_item(&pool, &saved).await.unwrap();

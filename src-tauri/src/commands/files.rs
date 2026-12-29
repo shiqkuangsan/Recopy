@@ -1,0 +1,333 @@
+//! Commands for the files behind an item. Everything here may touch a slow or missing
+//! disk, so it runs on blocking workers and gives up instead of keeping the panel waiting.
+
+use crate::clipboard::file_kind::{FileKind, classify};
+use crate::clipboard::files::{ResolvedFile, SOURCE_MISSING, resolve};
+use crate::clipboard::preview::{self, FilePreview, PreviewMode, stored_kind};
+use crate::clipboard::resources;
+use crate::db::{
+    DbPool,
+    queries::{self, FileLocation},
+};
+use serde::Serialize;
+use sqlx::SqlitePool;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
+use tauri::{AppHandle, State};
+use tokio::sync::Semaphore;
+
+const DISK_TIMEOUT: Duration = Duration::from_secs(2);
+/// Long enough for the system to open its first Office document.
+const PICTURE_TIMEOUT: Duration = Duration::from_secs(3);
+const PREVIEW_PICTURE_EDGE: u32 = 1600;
+
+/// Apart from the capture slots: a file on a sleeping volume must not delay saving a
+/// screenshot.
+static PICTURE_SLOTS: Semaphore = Semaphore::const_new(2);
+static STATUS_SLOTS: Semaphore = Semaphore::const_new(8);
+
+/// Items whose files could not be drawn. Asking again on every scroll would be wasted
+/// work; a restart or copying the file again gives them another chance.
+static WITHOUT_THUMBNAIL: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+
+pub fn retry_thumbnail(id: &str) {
+    WITHOUT_THUMBNAIL.lock().unwrap().remove(id);
+}
+
+async fn location(pool: &SqlitePool, id: &str) -> Result<FileLocation, String> {
+    queries::get_file_location(pool, id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Item not found".to_string())
+}
+
+/// The thumbnail of an item, drawn now if it has none yet. None if it cannot have one.
+pub async fn ensure_thumbnail(pool: &SqlitePool, id: &str) -> Result<Option<Vec<u8>>, String> {
+    let stored = || async {
+        queries::get_thumbnail(pool, id)
+            .await
+            .map_err(|e| e.to_string())
+    };
+    if let Some(bytes) = stored().await? {
+        return Ok(Some(bytes));
+    }
+    if WITHOUT_THUMBNAIL.lock().unwrap().contains(id) {
+        return Ok(None);
+    }
+    let location = location(pool, id).await?;
+    let drawable = match location.content_type.as_str() {
+        "image" => true,
+        "file" => stored_kind(&location).has_thumbnail(),
+        _ => false,
+    };
+    if !drawable {
+        return Ok(None);
+    }
+    let permit = PICTURE_SLOTS.acquire().await.map_err(|e| e.to_string())?;
+    // The capture or another card may have drawn it while this one was waiting.
+    if let Some(bytes) = stored().await? {
+        return Ok(Some(bytes));
+    }
+    let drawn = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let (path, kind) = picture_source(&location)?;
+        resources::file_thumbnail(&path, kind)
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .flatten();
+    match drawn {
+        Ok(bytes) => {
+            queries::update_thumbnail(pool, id, &bytes)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(Some(bytes))
+        }
+        Err(error) => {
+            log::debug!("No thumbnail for {}: {}", id, error);
+            WITHOUT_THUMBNAIL.lock().unwrap().insert(id.to_string());
+            Ok(None)
+        }
+    }
+}
+
+/// The file that stands for an item: its original image, or the first file still there.
+fn picture_source(location: &FileLocation) -> Result<(PathBuf, FileKind), String> {
+    if let Some(path) = &location.image_path {
+        return Ok((path.into(), FileKind::Image));
+    }
+    let path = resolve(location)
+        .into_iter()
+        .find_map(|file| file.available)
+        .ok_or(SOURCE_MISSING)?;
+    let kind = match stored_kind(location) {
+        FileKind::Multiple => classify(&path),
+        kind => kind,
+    };
+    Ok((path, kind))
+}
+
+/// Get the thumbnail for a single clipboard item (lazy loading).
+/// Raw binary response (ArrayBuffer in JS); `Vec<u8>` would serialize as a JSON
+/// number array several times the PNG size. Empty body = no thumbnail.
+#[tauri::command]
+pub async fn get_thumbnail(
+    db: State<'_, DbPool>,
+    id: String,
+) -> Result<tauri::ipc::Response, String> {
+    let bytes = ensure_thumbnail(&db.0, &id).await?;
+    Ok(tauri::ipc::Response::new(bytes.unwrap_or_default()))
+}
+
+/// A large picture of the item's file for the preview window, drawn by the system.
+/// Empty body = the system cannot draw it either.
+#[tauri::command]
+pub async fn get_preview_picture(
+    db: State<'_, DbPool>,
+    id: String,
+) -> Result<tauri::ipc::Response, String> {
+    let location = location(&db.0, &id).await?;
+    let permit = PICTURE_SLOTS.acquire().await.map_err(|e| e.to_string())?;
+    let drawn = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let (path, kind) = picture_source(&location)?;
+        resources::system_picture(&path, PREVIEW_PICTURE_EDGE, kind)
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .flatten();
+    let bytes = match drawn {
+        Ok(bytes) => Some(bytes),
+        Err(_) => ensure_thumbnail(&db.0, &id).await?,
+    };
+    Ok(tauri::ipc::Response::new(bytes.unwrap_or_default()))
+}
+
+/// What to show for a file item, including a size to lay the window out with.
+pub async fn build_preview(pool: &SqlitePool, id: &str) -> Result<FilePreview, String> {
+    let location = location(pool, id).await?;
+    let fallback = FilePreview::unavailable(&location);
+    let task = tokio::task::spawn_blocking(move || preview::build(&location));
+    let mut preview = match tokio::time::timeout(DISK_TIMEOUT, task).await {
+        Ok(Ok(preview)) => preview,
+        _ => return Ok(fallback),
+    };
+
+    let wants_shape = matches!(
+        preview.mode,
+        PreviewMode::Page | PreviewMode::Video | PreviewMode::Pdf | PreviewMode::Image
+    );
+    if wants_shape && preview.dimensions.is_none() {
+        let (pool, id) = (pool.clone(), id.to_string());
+        // A task of its own: a slow thumbnail still gets stored after we stop waiting.
+        let task = tokio::spawn(async move { ensure_thumbnail(&pool, &id).await });
+        let thumbnail = match tokio::time::timeout(PICTURE_TIMEOUT, task).await {
+            Ok(Ok(Ok(thumbnail))) => thumbnail,
+            _ => None,
+        };
+        preview.dimensions = thumbnail
+            .as_deref()
+            .and_then(preview::dimensions_from_thumbnail);
+        if preview.mode == PreviewMode::Page && thumbnail.is_none() {
+            preview.mode = PreviewMode::Info;
+        }
+    }
+    Ok(preview)
+}
+
+#[derive(Serialize)]
+pub struct FileStatus {
+    pub total: usize,
+    pub missing: usize,
+}
+
+/// How many of an item's files are still there. A volume that does not answer counts as
+/// present: claiming that a file is lost has to be certain.
+#[tauri::command]
+pub async fn get_file_status(db: State<'_, DbPool>, id: String) -> Result<FileStatus, String> {
+    let location = location(&db.0, &id).await?;
+    let check = async {
+        let permit = STATUS_SLOTS.acquire().await.map_err(|e| e.to_string())?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let files = resolve(&location);
+            FileStatus {
+                total: files.len(),
+                missing: files.iter().filter(|f| f.available.is_none()).count(),
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())
+    };
+    tokio::time::timeout(DISK_TIMEOUT, check)
+        .await
+        .unwrap_or(Ok(FileStatus {
+            total: 0,
+            missing: 0,
+        }))
+}
+
+/// Run a file manager action on the item's first available file, then hide the panel.
+async fn with_file(
+    app: &AppHandle,
+    db: &DbPool,
+    id: &str,
+    action: fn(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let location = location(&db.0, id).await?;
+    tokio::task::spawn_blocking(move || {
+        let file = resolve(&location)
+            .into_iter()
+            .find(|file| file.available.is_some())
+            .ok_or(SOURCE_MISSING)?;
+        action(&user_facing_path(&file))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    crate::hide_main_window(app);
+    Ok(())
+}
+
+/// The user's own file while it exists, so that edits do not land in our copy.
+fn user_facing_path(file: &ResolvedFile) -> PathBuf {
+    let original = PathBuf::from(&file.original);
+    match &file.available {
+        Some(copy) if !original.exists() => copy.clone(),
+        _ => original,
+    }
+}
+
+#[tauri::command]
+pub async fn open_file_item(
+    app: AppHandle,
+    db: State<'_, DbPool>,
+    id: String,
+) -> Result<(), String> {
+    with_file(&app, &db, &id, crate::platform::files::open).await
+}
+
+#[tauri::command]
+pub async fn reveal_file_item(
+    app: AppHandle,
+    db: State<'_, DbPool>,
+    id: String,
+) -> Result<(), String> {
+    with_file(&app, &db, &id, crate::platform::files::reveal).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::models::{ContentType, ItemExtras, NewClipboardItem};
+
+    #[test]
+    fn opening_prefers_the_users_file_over_our_copy() {
+        let here = std::env::current_exe().unwrap();
+        let file = |original: &str| ResolvedFile {
+            original: original.into(),
+            available: Some("/copy/a.txt".into()),
+        };
+        assert_eq!(user_facing_path(&file(here.to_str().unwrap())), here);
+        assert_eq!(
+            user_facing_path(&file("/nowhere/a.txt")),
+            Path::new("/copy/a.txt")
+        );
+    }
+
+    async fn file_item(pool: &SqlitePool, path: &Path, kind: FileKind) -> String {
+        let path = path.to_str().unwrap().to_string();
+        let item = NewClipboardItem {
+            content_type: ContentType::File,
+            plain_text: path.clone(),
+            rich_content: None,
+            thumbnail: None,
+            image_path: None,
+            file_name: Some("a".into()),
+            content_hash: path.clone(),
+            file_path: Some(path),
+            source_app: String::new(),
+            source_app_name: String::new(),
+            content_size: 1,
+            extras: ItemExtras {
+                file_kind: kind.as_str().into(),
+                ..Default::default()
+            },
+        };
+        queries::insert_item(pool, &item).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_missing_thumbnail_is_drawn_and_stored_on_demand() {
+        let pool = crate::db::test_pool().await;
+        let path = std::env::temp_dir().join(format!("recopy-{}.png", uuid::Uuid::new_v4()));
+        image::RgbImage::new(800, 400).save(&path).unwrap();
+        let id = file_item(&pool, &path, FileKind::Image).await;
+
+        let drawn = ensure_thumbnail(&pool, &id).await.unwrap().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            queries::get_thumbnail(&pool, &id).await.unwrap(),
+            Some(drawn)
+        );
+
+        let lost = file_item(&pool, Path::new("/nowhere/b.png"), FileKind::Image).await;
+        assert!(ensure_thumbnail(&pool, &lost).await.unwrap().is_none());
+        assert!(WITHOUT_THUMBNAIL.lock().unwrap().contains(&lost));
+        retry_thumbnail(&lost);
+        assert!(!WITHOUT_THUMBNAIL.lock().unwrap().contains(&lost));
+    }
+
+    #[tokio::test]
+    async fn a_page_nobody_can_draw_falls_back_to_file_information() {
+        let pool = crate::db::test_pool().await;
+        let path = std::env::temp_dir().join(format!("recopy-{}.docx", uuid::Uuid::new_v4()));
+        std::fs::write(&path, b"not a document").unwrap();
+        let id = file_item(&pool, &path, FileKind::Document).await;
+        let preview = build_preview(&pool, &id).await.unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(preview.mode, PreviewMode::Info);
+        assert!(!preview.missing);
+    }
+}

@@ -49,9 +49,16 @@ async fn snapshot(pool: &SqlitePool) -> BTreeMap<String, Vec<Vec<String>>> {
             .fetch_all(pool)
             .await
             .unwrap();
-        let projection = columns
+        // Columns the legacy schema did not have yet (migration 010) are not compared.
+        let added = ["file_kind", "file_paths", "snapshot_dir", "pixel_hash"];
+        let names: Vec<String> = columns
             .iter()
-            .map(|r| format!("quote(\"{}\")", r.get::<String, _>("name")))
+            .map(|r| r.get("name"))
+            .filter(|name: &String| !added.contains(&name.as_str()))
+            .collect();
+        let projection = names
+            .iter()
+            .map(|name| format!("quote(\"{name}\")"))
             .collect::<Vec<_>>()
             .join(",");
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -63,7 +70,7 @@ async fn snapshot(pool: &SqlitePool) -> BTreeMap<String, Vec<Vec<String>>> {
         result.insert(
             table.to_string(),
             rows.into_iter()
-                .map(|r| (0..columns.len()).map(|i| r.get(i)).collect())
+                .map(|r| (0..names.len()).map(|i| r.get(i)).collect())
                 .collect(),
         );
     }
@@ -97,11 +104,25 @@ async fn upgrade_preserves_all_source_columns_and_search_and_is_idempotent() {
     legacy_migrator().run(&pool).await.unwrap();
     seed(&pool).await;
     let before = snapshot(&pool).await;
-    let searches = search_ids(&pool).await;
     MIGRATOR.run(&pool).await.unwrap();
     MIGRATOR.run(&pool).await.unwrap();
     assert_eq!(snapshot(&pool).await, before);
-    assert_eq!(search_ids(&pool).await, searches);
+    // Per query: all items, then favorites only.
+    let found: [&[&str]; 12] = [
+        &["third", "new", "old"],
+        &["third", "old"],
+        &["new", "old"],
+        &["old"],
+        &["new", "old"],
+        &["old"],
+        &["old"],
+        &["old"],
+        &["new", "old"],
+        &["old"],
+        &[],
+        &[],
+    ];
+    assert_eq!(search_ids(&pool).await, found);
     let remaining: i64 =
         sqlx::query_scalar("SELECT count(*) FROM sqlite_master WHERE name GLOB 'clipboard_fts*'")
             .fetch_one(&pool)
