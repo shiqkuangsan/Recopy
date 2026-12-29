@@ -122,6 +122,22 @@ fn remove_owned_paths(paths: Vec<String>) {
     }
 }
 
+/// Like remove_owned_paths, after deleting many rows: one of them may have been favorited
+/// or copied again since the paths were listed, and then it is still there.
+async fn remove_abandoned_paths(pool: &sqlx::SqlitePool, mut paths: Vec<String>) {
+    if paths.is_empty() {
+        return;
+    }
+    match queries::get_all_owned_paths(pool).await {
+        Ok(owned) => {
+            let owned: std::collections::HashSet<_> = owned.into_iter().collect();
+            paths.retain(|path| !owned.contains(path));
+            remove_owned_paths(paths);
+        }
+        Err(e) => log::warn!("Left files for the next startup cleanup: {}", e),
+    }
+}
+
 /// Delete a clipboard item together with its original image and file copies.
 #[tauri::command]
 pub async fn delete_clipboard_item(db: State<'_, DbPool>, id: String) -> Result<(), String> {
@@ -588,7 +604,7 @@ pub async fn clear_history(app: AppHandle, db: State<'_, DbPool>) -> Result<i64,
         .await
         .map_err(|e| e.to_string())?;
     emit_bulk_change(&app);
-    remove_owned_paths(owned);
+    remove_abandoned_paths(&db.0, owned).await;
     Ok(count)
 }
 
@@ -621,7 +637,7 @@ pub async fn run_retention_cleanup(app: AppHandle, db: State<'_, DbPool>) -> Res
         .await
         .map_err(|e| e.to_string())?;
     emit_bulk_change(&app);
-    remove_owned_paths(owned);
+    remove_abandoned_paths(&db.0, owned).await;
     Ok(deleted)
 }
 
@@ -1056,9 +1072,10 @@ pub async fn process_clipboard_change(
         .as_ref()
         .and_then(|files| files.snapshot_dir.clone());
     let result = store_captured(app, captured).await;
-    // A copy made for this capture belongs to nobody unless a new item took it.
+    // A copy made for this capture belongs to nobody unless a new item took it. After an
+    // error that is not certain; the cleanup at the next start decides.
     if let Some(dir) = snapshot
-        && !matches!(result, Ok(Some((_, true))))
+        && matches!(result, Ok(None | Some((_, false))))
     {
         remove_owned_paths(vec![dir.to_string_lossy().to_string()]);
     }

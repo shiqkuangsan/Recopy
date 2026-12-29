@@ -33,6 +33,16 @@ describe("FilePreview", () => {
     expect(video.querySelector("video")?.src).toContain("a.mp4?r=3");
   });
 
+  it("takes the keyboard back from the PDF viewer when the pointer leaves", () => {
+    const frame = show(detail({ mode: "pdf", kind: "pdf" }, "a.pdf")).container.querySelector(
+      "iframe",
+    )!;
+    frame.focus();
+    expect(document.activeElement).toBe(frame);
+    fireEvent.mouseLeave(frame);
+    expect(document.activeElement).toBe(document.body);
+  });
+
   it("pauses playback while the preview closes", () => {
     const pause = vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
     const item = detail({ mode: "audio", kind: "audio" }, "a.mp3");

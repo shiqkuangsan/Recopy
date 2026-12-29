@@ -158,6 +158,18 @@ fn read_head(path: &Path) -> Vec<u8> {
     head
 }
 
+/// Whether the content is a PDF, whatever the name says. A web page named `.pdf` would
+/// otherwise run as one in the preview.
+pub fn is_pdf(path: &Path) -> bool {
+    read_head(path).starts_with(b"%PDF-")
+}
+
+/// Pipes and devices: opening one can wait forever.
+pub fn is_special(path: &Path) -> bool {
+    path.metadata()
+        .is_ok_and(|meta| !meta.is_file() && !meta.is_dir())
+}
+
 fn is_transport_stream(head: &[u8]) -> bool {
     head.len() > 376 && [0, 188, 376].iter().all(|&at| head[at] == 0x47)
 }

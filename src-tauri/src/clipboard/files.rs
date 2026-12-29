@@ -4,7 +4,7 @@
 use super::file_kind::{FileKind, classify};
 use crate::db::queries::FileLocation;
 use sha2::{Digest, Sha256};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
 
 /// Directory below app data that holds copies of temporary files.
@@ -75,6 +75,12 @@ fn is_placeholder(path: &Path, size: u64) -> bool {
             || has_components(path, &["AppData"]))
 }
 
+/// Only then is a file lost. Missing permissions or a server that is down say nothing
+/// about the file itself.
+fn is_gone(error: &std::io::Error) -> bool {
+    matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+}
+
 /// What to store for a file copy.
 #[derive(Debug)]
 pub enum FileCapture {
@@ -115,24 +121,35 @@ pub fn base_name(path: &str) -> String {
 /// Decide what to keep of the copied files. `max_bytes` limits what Recopy stores itself;
 /// a plain reference costs nothing, so it has no size limit. Run on a blocking worker.
 pub fn capture(paths: Vec<String>, app_data: &Path, max_bytes: u64) -> Option<FileCapture> {
-    let mut files = Vec::new();
+    // Our own copies go away with their item, so a second item needs its own.
+    let is_temporary = |path: &str| {
+        let path = Path::new(path);
+        is_temporary(path) || path.starts_with(app_data)
+    };
+    // The size is None for anything but a readable regular file.
+    let mut files: Vec<(String, Option<u64>)> = Vec::new();
     for path in paths {
-        let Ok(meta) = std::fs::metadata(&path).or_else(|_| std::fs::symlink_metadata(&path))
-        else {
-            log::info!("Skipping a copied file that no longer exists");
-            continue;
+        let size = match std::fs::metadata(&path).or_else(|_| std::fs::symlink_metadata(&path)) {
+            Ok(meta) => meta.is_file().then_some(meta.len()),
+            Err(error) if is_gone(&error) => {
+                log::info!("Skipping a copied file that no longer exists");
+                continue;
+            }
+            Err(error) => {
+                log::info!("Keeping a copied file that cannot be read now: {}", error);
+                None
+            }
         };
-        if meta.is_file() && is_placeholder(Path::new(&path), meta.len()) {
+        if size.is_some_and(|size| is_placeholder(Path::new(&path), size)) {
             log::info!("Skipping an empty placeholder file");
             continue;
         }
-        files.push((path, meta));
+        files.push((path, size));
     }
 
-    if let [(path, meta)] = files.as_slice()
-        && meta.is_file()
-        && meta.len() <= max_bytes
-        && is_temporary(Path::new(path))
+    if let [(path, Some(size))] = files.as_slice()
+        && *size <= max_bytes
+        && is_temporary(path)
         && let Some(bytes) = read_picture(Path::new(path), max_bytes)
     {
         return Some(FileCapture::Image(bytes));
@@ -143,18 +160,14 @@ pub fn capture(paths: Vec<String>, app_data: &Path, max_bytes: u64) -> Option<Fi
         [(path, _)] => classify(Path::new(path)),
         _ => FileKind::Multiple,
     };
-    let size = files
-        .iter()
-        .filter(|(_, meta)| meta.is_file())
-        .map(|(_, meta)| meta.len())
-        .sum();
+    let size = files.iter().filter_map(|(_, size)| *size).sum();
     let temporary: Vec<usize> = files
         .iter()
         .enumerate()
-        .filter(|(_, (path, meta))| meta.is_file() && is_temporary(Path::new(path)))
+        .filter(|(_, (path, size))| size.is_some() && is_temporary(path))
         .map(|(index, _)| index)
         .collect();
-    let snapshot_bytes: u64 = temporary.iter().map(|&index| files[index].1.len()).sum();
+    let snapshot_bytes: u64 = temporary.iter().filter_map(|&index| files[index].1).sum();
     let paths: Vec<String> = files.into_iter().map(|(path, _)| path).collect();
 
     let mut captured = CapturedFiles {
@@ -238,25 +251,41 @@ fn snapshot(
         })
 }
 
-/// Copy at most `budget` bytes, even if the file grows meanwhile. Returns its SHA-256.
+/// Let the system copy the file: that keeps the executable bit and the mark of a download
+/// from the internet, which a copy of the bytes alone would lose. Returns its SHA-256.
 fn copy_bounded(from: &Path, to: &Path, budget: &mut u64) -> std::io::Result<Vec<u8>> {
-    let mut source = std::fs::File::open(from)?;
-    let mut target = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(to)?;
+    std::fs::copy(from, to)?;
+    let mut copy = std::fs::File::open(to)?;
+    // The file may have grown since it was measured.
+    *budget = budget
+        .checked_sub(copy.metadata()?.len())
+        .ok_or_else(|| std::io::Error::other("file grew beyond the size limit"))?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 64 * 1024];
     loop {
-        let read = source.read(&mut buffer)?;
-        if read == 0 {
-            return Ok(hasher.finalize().to_vec());
+        match copy.read(&mut buffer)? {
+            0 => return Ok(hasher.finalize().to_vec()),
+            read => hasher.update(&buffer[..read]),
         }
-        *budget = budget
-            .checked_sub(read as u64)
-            .ok_or_else(|| std::io::Error::other("file grew beyond the size limit"))?;
-        hasher.update(&buffer[..read]);
-        target.write_all(&buffer[..read])?;
+    }
+}
+
+/// Whether two files hold the same bytes.
+pub fn same_content(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::io::{BufRead, BufReader};
+    let (a, b) = (std::fs::File::open(a)?, std::fs::File::open(b)?);
+    if a.metadata()?.len() != b.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut a, mut b) = (BufReader::new(a), BufReader::new(b));
+    loop {
+        let (left, right) = (a.fill_buf()?, b.fill_buf()?);
+        let count = left.len().min(right.len());
+        if count == 0 || left[..count] != right[..count] {
+            return Ok(left.is_empty() && right.is_empty());
+        }
+        a.consume(count);
+        b.consume(count);
     }
 }
 
@@ -288,7 +317,7 @@ pub fn resolve(location: &FileLocation) -> Vec<ResolvedFile> {
             let available = copy
                 .into_iter()
                 .chain([PathBuf::from(&original)])
-                .find(|path| path.symlink_metadata().is_ok());
+                .find(|path| !matches!(path.symlink_metadata(), Err(error) if is_gone(&error)));
             ResolvedFile {
                 original,
                 available,
@@ -413,6 +442,65 @@ mod tests {
         assert_eq!(copy.file_name().unwrap(), "note.txt");
         assert_eq!(std::fs::read(copy).unwrap(), b"first");
         assert_eq!(resolved[1].available.as_deref(), Some(Path::new(&own)));
+    }
+
+    #[test]
+    fn a_copy_of_our_copy_gets_its_own() {
+        let dirs = Dirs::new();
+        let cached = dirs.file("Library/Caches/ime/note.txt", b"first");
+        let first = dirs.files(&[&cached], 1 << 20);
+        std::fs::remove_file(&cached).unwrap();
+        let copy = resolve(&location(&first))[0].available.clone().unwrap();
+        let second = dirs.files(&[&copy.to_string_lossy().to_string()], 1 << 20);
+        assert!(second.snapshot_dir.is_some() && second.snapshot_dir != first.snapshot_dir);
+        assert_eq!(second.identity, first.identity);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copies_stay_executable_and_keep_the_download_mark() {
+        use std::os::unix::fs::PermissionsExt;
+        let dirs = Dirs::new();
+        let cached = dirs.file("Library/Caches/ime/run.command", b"#!/bin/sh\n");
+        std::fs::set_permissions(&cached, std::fs::Permissions::from_mode(0o755)).unwrap();
+        #[cfg(target_os = "macos")]
+        let xattr = |args: &[&str], path: &Path| {
+            let output = std::process::Command::new("/usr/bin/xattr")
+                .args(args)
+                .arg(path)
+                .output()
+                .unwrap();
+            String::from_utf8(output.stdout).unwrap()
+        };
+        #[cfg(target_os = "macos")]
+        xattr(
+            &["-w", "com.apple.quarantine", "0081;0;Safari;"],
+            Path::new(&cached),
+        );
+        let files = dirs.files(&[&cached], 1 << 20);
+        let copy = resolve(&location(&files))[0].available.clone().unwrap();
+        assert_ne!(copy, Path::new(&cached));
+        assert_eq!(copy.metadata().unwrap().permissions().mode() & 0o777, 0o755);
+        #[cfg(target_os = "macos")]
+        assert!(xattr(&["-p", "com.apple.quarantine"], &copy).contains("Safari"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_we_may_not_read_is_not_a_lost_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let dirs = Dirs::new();
+        let path = dirs.file("Documents/a.txt", b"x");
+        let folder = Path::new(&path).parent().unwrap().to_path_buf();
+        let mode = |mode| std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode));
+        mode(0o000).unwrap();
+        // Root reads everything; then there is nothing to check here.
+        if std::fs::metadata(&path).is_err() {
+            let files = dirs.files(&[&path], 1 << 20);
+            assert_eq!((files.size, files.paths.len()), (0, 1));
+            assert!(resolve(&location(&files))[0].available.is_some());
+        }
+        mode(0o755).unwrap();
     }
 
     #[test]

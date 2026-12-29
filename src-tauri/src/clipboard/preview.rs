@@ -1,7 +1,7 @@
 //! What the preview window shows for a file. Built on every open, so an edited or deleted
 //! file is never shown from memory.
 
-use super::file_kind::{FileKind, classify, classify_name, type_token};
+use super::file_kind::{FileKind, classify, classify_name, is_pdf, is_special, type_token};
 use super::files::{ResolvedFile, base_name, resolve};
 use crate::db::queries::FileLocation;
 use serde::{Deserialize, Serialize};
@@ -127,6 +127,9 @@ pub fn build(location: &FileLocation) -> FilePreview {
     };
 
     let kind = classify(&path);
+    if is_special(&path) {
+        return FilePreview::info(kind, false);
+    }
     let mut preview = FilePreview {
         path: Some(path.to_string_lossy().to_string()),
         ..FilePreview::info(kind, false)
@@ -138,8 +141,8 @@ pub fn build(location: &FileLocation) -> FilePreview {
         }
         FileKind::Video => PreviewMode::Video,
         FileKind::Audio => PreviewMode::Audio,
-        FileKind::Pdf => PreviewMode::Pdf,
-        FileKind::Document | FileKind::App | FileKind::Other => PreviewMode::Page,
+        FileKind::Pdf if is_pdf(&path) => PreviewMode::Pdf,
+        FileKind::Pdf | FileKind::Document | FileKind::App | FileKind::Other => PreviewMode::Page,
         FileKind::Text => {
             preview.text = read_text(&path).ok();
             match type_token(&path.to_string_lossy()).as_str() {
@@ -257,9 +260,11 @@ fn list_archive(path: &Path) -> Option<Entries> {
     let name = path.file_name()?.to_string_lossy().to_lowercase();
     let file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
     if name.ends_with(".tar") {
-        list_tar(file)
+        // Seeking skips the contents, which may be many gigabytes.
+        list_tar(tar::Archive::new(file).entries_with_seek().ok()?)
     } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
-        list_tar(flate2::read::GzDecoder::new(file).take(MAX_UNPACKED_BYTES))
+        let unpacked = flate2::read::GzDecoder::new(file).take(MAX_UNPACKED_BYTES);
+        list_tar(tar::Archive::new(unpacked).entries().ok()?)
     } else {
         list_zip(file)
     }
@@ -303,11 +308,10 @@ fn list_zip(reader: impl Read + std::io::Seek) -> Option<Entries> {
     })
 }
 
-fn list_tar(reader: impl Read) -> Option<Entries> {
-    let mut archive = tar::Archive::new(reader);
+fn list_tar<R: Read>(entries: tar::Entries<R>) -> Option<Entries> {
     let mut items = Vec::new();
     let mut complete = true;
-    for entry in archive.entries().ok()? {
+    for entry in entries {
         // Hitting the unpack limit looks like a damaged file; show what was read so far.
         let Ok(entry) = entry else {
             complete = false;
@@ -373,7 +377,6 @@ mod tests {
             ("a.tiff", PreviewMode::Image),
             ("a.mp4", PreviewMode::Video),
             ("a.mp3", PreviewMode::Audio),
-            ("a.pdf", PreviewMode::Pdf),
             ("a.docx", PreviewMode::Page),
             ("a.md", PreviewMode::Markdown),
             ("a.csv", PreviewMode::Table),
@@ -384,6 +387,46 @@ mod tests {
             assert_eq!(preview.mode, mode, "{name}");
             assert!(!preview.missing);
         }
+    }
+
+    #[test]
+    fn only_a_real_pdf_reaches_the_embedded_viewer() {
+        let dir = Dir::new();
+        assert_eq!(dir.preview("a.pdf", b"%PDF-1.7\n").mode, PreviewMode::Pdf);
+        let page = dir.preview("b.pdf", b"<html><script>alert(1)</script></html>");
+        assert_eq!((page.mode, page.kind), (PreviewMode::Page, FileKind::Pdf));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_is_not_opened() {
+        let dir = Dir::new();
+        let pipe = dir.0.join("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        assert_eq!(build(&at(&pipe)).mode, PreviewMode::Info);
+    }
+
+    /// Listing used to read through every member.
+    #[test]
+    fn a_tar_with_a_huge_member_is_listed_at_once() {
+        let dir = Dir::new();
+        let path = dir.0.join("big.tar");
+        let size = 64u64 << 30;
+        let mut header = tar::Header::new_gnu();
+        header.set_path("big.bin").unwrap();
+        header.set_size(size);
+        header.set_cksum();
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.write_all(header.as_bytes()).unwrap();
+        file.set_len(512 + size + 1024).unwrap();
+        let start = std::time::Instant::now();
+        let entries = build(&at(&path)).entries.unwrap();
+        assert_eq!(
+            (entries.items[0].size, entries.total),
+            (Some(size), Some(1))
+        );
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
     }
 
     #[test]

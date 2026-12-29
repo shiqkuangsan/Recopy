@@ -1,8 +1,8 @@
 //! Commands for the files behind an item. Everything here may touch a slow or missing
 //! disk, so it runs on blocking workers and gives up instead of keeping the panel waiting.
 
-use crate::clipboard::file_kind::{FileKind, classify};
-use crate::clipboard::files::{ResolvedFile, SOURCE_MISSING, resolve};
+use crate::clipboard::file_kind::{FileKind, classify, is_special};
+use crate::clipboard::files::{ResolvedFile, SOURCE_MISSING, resolve, same_content};
 use crate::clipboard::preview::{self, FilePreview, PreviewMode, stored_kind};
 use crate::clipboard::resources;
 use crate::db::{
@@ -26,7 +26,7 @@ const PREVIEW_PICTURE_EDGE: u32 = 1600;
 /// Apart from the capture slots: a file on a sleeping volume must not delay saving a
 /// screenshot.
 static PICTURE_SLOTS: Semaphore = Semaphore::const_new(2);
-static STATUS_SLOTS: Semaphore = Semaphore::const_new(8);
+static DISK_SLOTS: Semaphore = Semaphore::const_new(8);
 
 /// Items whose files could not be drawn. Asking again on every scroll would be wasted
 /// work; a restart or copying the file again gives them another chance.
@@ -34,6 +34,19 @@ static WITHOUT_THUMBNAIL: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Defau
 
 pub fn retry_thumbnail(id: &str) {
     WITHOUT_THUMBNAIL.lock().unwrap().remove(id);
+}
+
+/// A quick look at the disk. None if the volume does not answer in time.
+async fn on_disk<T: Send + 'static>(look: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let run = async {
+        let permit = DISK_SLOTS.acquire().await.ok()?;
+        let look = move || {
+            let _permit = permit;
+            look()
+        };
+        tokio::task::spawn_blocking(look).await.ok()
+    };
+    tokio::time::timeout(DISK_TIMEOUT, run).await.ok().flatten()
 }
 
 async fn location(pool: &SqlitePool, id: &str) -> Result<FileLocation, String> {
@@ -65,6 +78,10 @@ pub async fn ensure_thumbnail(pool: &SqlitePool, id: &str) -> Result<Option<Vec<
     if !drawable {
         return Ok(None);
     }
+    // Before taking a slot, so that a dead volume cannot keep all other pictures waiting.
+    let Some(source) = on_disk(move || picture_source(&location)).await else {
+        return Ok(None);
+    };
     let permit = PICTURE_SLOTS.acquire().await.map_err(|e| e.to_string())?;
     // The capture or another card may have drawn it while this one was waiting.
     if let Some(bytes) = stored().await? {
@@ -72,7 +89,7 @@ pub async fn ensure_thumbnail(pool: &SqlitePool, id: &str) -> Result<Option<Vec<
     }
     let drawn = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let (path, kind) = picture_source(&location)?;
+        let (path, kind) = source?;
         resources::file_thumbnail(&path, kind)
     })
     .await
@@ -102,6 +119,9 @@ fn picture_source(location: &FileLocation) -> Result<(PathBuf, FileKind), String
         .into_iter()
         .find_map(|file| file.available)
         .ok_or(SOURCE_MISSING)?;
+    if is_special(&path) {
+        return Err("Not a file with content".into());
+    }
     let kind = match stored_kind(location) {
         FileKind::Multiple => classify(&path),
         kind => kind,
@@ -129,10 +149,13 @@ pub async fn get_preview_picture(
     id: String,
 ) -> Result<tauri::ipc::Response, String> {
     let location = location(&db.0, &id).await?;
+    let source = on_disk(move || picture_source(&location))
+        .await
+        .unwrap_or_else(|| Err("The volume does not answer".into()));
     let permit = PICTURE_SLOTS.acquire().await.map_err(|e| e.to_string())?;
     let drawn = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let (path, kind) = picture_source(&location)?;
+        let (path, kind) = source?;
         resources::system_picture(&path, PREVIEW_PICTURE_EDGE, kind)
     })
     .await
@@ -192,20 +215,13 @@ pub async fn get_file_status(db: State<'_, DbPool>, id: String) -> Result<FileSt
     let has_thumbnail = queries::has_thumbnail(&db.0, &id)
         .await
         .map_err(|e| e.to_string())?;
-    let check = async {
-        let permit = STATUS_SLOTS.acquire().await.map_err(|e| e.to_string())?;
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let files = resolve(&location);
-            let missing = files.iter().filter(|f| f.available.is_none()).count();
-            (files.len(), missing)
-        })
-        .await
-        .map_err(|e| e.to_string())
-    };
-    let (total, missing) = tokio::time::timeout(DISK_TIMEOUT, check)
-        .await
-        .unwrap_or(Ok((0, 0)))?;
+    let (total, missing) = on_disk(move || {
+        let files = resolve(&location);
+        let missing = files.iter().filter(|f| f.available.is_none()).count();
+        (files.len(), missing)
+    })
+    .await
+    .unwrap_or((0, 0));
     Ok(FileStatus {
         total,
         missing,
@@ -234,11 +250,14 @@ async fn with_file(
     Ok(())
 }
 
-/// The user's own file while it exists, so that edits do not land in our copy.
+/// The user's own file, so that edits do not land in our copy; unless it is gone or was
+/// overwritten, as names in temp directories often are.
 fn user_facing_path(file: &ResolvedFile) -> PathBuf {
     let original = PathBuf::from(&file.original);
     match &file.available {
-        Some(copy) if !original.exists() => copy.clone(),
+        Some(copy) if *copy != original && !same_content(copy, &original).unwrap_or(false) => {
+            copy.clone()
+        }
         _ => original,
     }
 }
@@ -267,17 +286,22 @@ mod tests {
     use crate::db::models::{ContentType, ItemExtras, NewClipboardItem};
 
     #[test]
-    fn opening_prefers_the_users_file_over_our_copy() {
-        let here = std::env::current_exe().unwrap();
-        let file = |original: &str| ResolvedFile {
-            original: original.into(),
-            available: Some("/copy/a.txt".into()),
+    fn opening_prefers_the_users_file_while_it_is_what_was_copied() {
+        let dir = std::env::temp_dir().join(format!("recopy-open-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let (original, copy) = (dir.join("a.txt"), dir.join("copy.txt"));
+        std::fs::write(&original, b"one").unwrap();
+        std::fs::write(&copy, b"one").unwrap();
+        let file = ResolvedFile {
+            original: original.to_str().unwrap().into(),
+            available: Some(copy.clone()),
         };
-        assert_eq!(user_facing_path(&file(here.to_str().unwrap())), here);
-        assert_eq!(
-            user_facing_path(&file("/nowhere/a.txt")),
-            Path::new("/copy/a.txt")
-        );
+        assert_eq!(user_facing_path(&file), original);
+        std::fs::write(&original, b"two").unwrap();
+        assert_eq!(user_facing_path(&file), copy);
+        std::fs::remove_file(&original).unwrap();
+        assert_eq!(user_facing_path(&file), copy);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     async fn file_item(pool: &SqlitePool, path: &Path, kind: FileKind) -> String {
