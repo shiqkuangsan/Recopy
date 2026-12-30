@@ -100,6 +100,12 @@ fn cached_setting(app: &tauri::AppHandle, key: &str, default: &str) -> String {
         .unwrap_or_else(|| default.to_string())
 }
 
+/// Whether the windows show native material: not when the user turned it off, here or for
+/// the whole system. Call on the main thread.
+pub fn vibrancy_enabled(app: &tauri::AppHandle) -> bool {
+    cached_setting(app, "vibrancy", "true") != "false" && !platform::reduces_transparency()
+}
+
 fn cached_setting_bool(app: &tauri::AppHandle, key: &str, default: bool) -> bool {
     match app
         .try_state::<db::SettingsCache>()
@@ -648,6 +654,7 @@ pub fn show_main_window(app: &tauri::AppHandle) {
             "clear_search_after_use": clear_search_after_use,
             "search_history_enabled": search_history_enabled,
             "vibrancy": vibrancy,
+            "reduce_transparency": platform::reduces_transparency(),
             "menu_bar_height": menu_bar_height,
         }),
     );
@@ -921,7 +928,7 @@ pub fn open_settings_window_impl(app: &tauri::AppHandle, window_theme: Option<ta
             .transparent(true)
             .title_bar_style(tauri::TitleBarStyle::Overlay)
             .hidden_title(true);
-        if cached_setting(app, "vibrancy", "true") != "false" {
+        if vibrancy_enabled(app) {
             builder.effects(platform::settings_effects())
         } else {
             builder
@@ -1119,17 +1126,12 @@ async fn maintain_storage(app: &tauri::AppHandle) {
         }
         Err(e) => log::warn!("Classifying older file items failed: {}", e),
     }
-    let moved = match db::queries::move_inline_thumbnails(&pool.0).await {
-        Ok(moved) => moved,
-        Err(e) => {
-            log::warn!("Moving inline thumbnails failed: {}", e);
-            0
-        }
-    };
-    if moved > 0 {
-        log::info!("Moved {} thumbnails out of the item table", moved);
+    match db::queries::move_inline_thumbnails(&pool.0).await {
+        Ok(0) => {}
+        Ok(moved) => log::info!("Moved {} thumbnails out of the item table", moved),
+        Err(e) => log::warn!("Moving inline thumbnails failed: {}", e),
     }
-    match db::queries::compact_if_fragmented(&pool.0, moved).await {
+    match db::queries::compact_if_fragmented(&pool.0).await {
         Ok(Some(bytes)) => log::info!("Compacted the database, released {}B", bytes),
         Ok(None) => {}
         Err(e) => log::warn!("Compacting the database failed: {}", e),

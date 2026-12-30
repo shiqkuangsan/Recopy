@@ -126,6 +126,8 @@ settings (key)                                              独立键值表
 | `max_item_size_mb` | `10` | 单条最大体积限制（1–100 MB） |
 | `close_on_blur` | `true` | 失焦时自动隐藏面板 |
 
+**内部键：** `compact_pending` 不是用户设置。大批搬迁缩略图前写入，数据库压缩成功后删除；中途退出时，下次启动据此补做压缩。
+
 **写入方式：** `set_setting` 使用 `INSERT ... ON CONFLICT(key) DO UPDATE` 实现原子 upsert。
 
 ---

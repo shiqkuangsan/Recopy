@@ -600,6 +600,10 @@ pub async fn move_inline_thumbnails(pool: &SqlitePool) -> Result<usize, sqlx::Er
         sqlx::query_as("SELECT id FROM clipboard_items WHERE thumbnail IS NOT NULL")
             .fetch_all(pool)
             .await?;
+    if ids.len() >= COMPACT_MIN_MOVED {
+        // Before the first batch: quitting at any point after it still leaves the note.
+        set_setting(pool, COMPACT_PENDING, "true").await?;
+    }
 
     for batch in ids.chunks(THUMBNAIL_MOVE_BATCH) {
         let mut tx = pool.begin().await?;
@@ -631,15 +635,14 @@ const COMPACT_MIN_FREE_RATIO: i64 = 4;
 /// Moving this many thumbnails (~10 MB) also leaves the rows scattered. The moved blobs
 /// reuse the pages they free, so the free-space test alone would miss it.
 const COMPACT_MIN_MOVED: usize = 200;
+/// Settings key noting such a move until the rebuild succeeds, so that quitting in
+/// between only postpones it.
+const COMPACT_PENDING: &str = "compact_pending";
 
-/// Defragment the database once deletions have left it mostly holes, or `moved`
-/// thumbnails have spread its rows out: scattered rows turn every cold read into random
-/// I/O. Readers keep working; writers wait on `busy_timeout`. Returns the bytes
-/// released, if it ran.
-pub async fn compact_if_fragmented(
-    pool: &SqlitePool,
-    moved: usize,
-) -> Result<Option<i64>, sqlx::Error> {
+/// Defragment the database once deletions have left it mostly holes, or moved thumbnails
+/// have spread its rows out: scattered rows turn every cold read into random I/O. Readers
+/// keep working; writers wait on `busy_timeout`. Returns the bytes released, if it ran.
+pub async fn compact_if_fragmented(pool: &SqlitePool) -> Result<Option<i64>, sqlx::Error> {
     let (page_size, pages, free): (i64, i64, i64) = sqlx::query_as(
         "SELECT (SELECT page_size FROM pragma_page_size),
                 (SELECT page_count FROM pragma_page_count),
@@ -649,11 +652,15 @@ pub async fn compact_if_fragmented(
     .await?;
     let mostly_holes =
         free * page_size >= COMPACT_MIN_FREE_BYTES && free * COMPACT_MIN_FREE_RATIO >= pages;
-    if !mostly_holes && moved < COMPACT_MIN_MOVED {
+    if !mostly_holes && get_setting(pool, COMPACT_PENDING).await?.is_none() {
         return Ok(None);
     }
 
     sqlx::query("VACUUM").execute(pool).await?;
+    sqlx::query("DELETE FROM settings WHERE key = ?")
+        .bind(COMPACT_PENDING)
+        .execute(pool)
+        .await?;
     // The rebuild went through the WAL; hand that disk space back as well.
     sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
         .execute(pool)

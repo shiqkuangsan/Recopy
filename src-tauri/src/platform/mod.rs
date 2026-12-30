@@ -74,6 +74,19 @@ pub struct MenuEntry {
     pub enabled: bool,
 }
 
+/// Whether the system asks for solid windows (macOS "Reduce transparency"). WebKit has no
+/// `prefers-reduced-transparency`, so the pages hear it from here. Call on the main thread.
+pub fn reduces_transparency() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceTransparency()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false // Windows are solid there already.
+    }
+}
+
 /// Run `f` inside an Objective-C autorelease pool on macOS (no-op elsewhere).
 /// Needed for AppKit calls made off the main thread, whose run loop would
 /// otherwise be the only thing draining autoreleased objects.
