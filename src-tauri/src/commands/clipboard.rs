@@ -889,11 +889,6 @@ fn calculate_preview_size(detail: &ItemDetail, available_w: f64, available_h: f6
             (content_width, height)
         }
         "file" => {
-            // Rows drawn by FilePreview's list and table layouts, header included.
-            let rows = |count: usize, width: f64| {
-                let height = count as f64 * 30.0 + img_chrome_y + 24.0;
-                (width.min(max_w), height.clamp(min_h, max_h))
-            };
             let info = (400.0, 300.0 + img_chrome_y);
             let Some(file) = &detail.file else {
                 return info;
@@ -921,14 +916,18 @@ fn calculate_preview_size(detail: &ItemDetail, available_w: f64, available_h: f6
                 }
                 PreviewMode::Table => {
                     let text = file.text.as_ref().map_or("", |text| &text.content);
-                    rows(text.lines().count(), 860.0)
+                    // TablePreview's cells, header included: text-sm (20) + py-1.5 (12) + border (1)
+                    let height = text.lines().count() as f64 * 33.0 + text_pad + img_chrome_y;
+                    (860.0_f64.min(max_w), height.clamp(min_h, max_h))
                 }
-                PreviewMode::List => rows(
-                    file.entries
+                PreviewMode::List => {
+                    let count = file
+                        .entries
                         .as_ref()
-                        .map_or(0, |entries| entries.items.len()),
-                    520.0,
-                ),
+                        .map_or(0, |entries| entries.items.len());
+                    let height = count as f64 * 30.0 + img_chrome_y + 24.0;
+                    (520.0_f64.min(max_w), height.clamp(min_h, max_h))
+                }
                 PreviewMode::Info => info,
             }
         }
@@ -1538,5 +1537,33 @@ mod note_title_tests {
         assert!(normalize_note_title("first\nsecond").is_err());
         assert!(normalize_note_title("first\u{2028}second").is_err());
         assert!(normalize_note_title("first\0second").is_err());
+    }
+}
+
+#[cfg(test)]
+mod preview_size_tests {
+    use super::*;
+
+    #[test]
+    fn table_preview_is_tall_enough_for_every_row() {
+        let detail: ItemDetail = serde_json::from_value(serde_json::json!({
+            "id": "1",
+            "note_title": "",
+            "content_type": "file",
+            "plain_text": "",
+            "content_size": 0,
+            "revision": 0,
+            "file": {
+                "mode": "table",
+                "kind": "text",
+                "missing": false,
+                "text": { "content": "a,b\n".repeat(9), "truncated": false, "encoding": "UTF-8" },
+            },
+        }))
+        .unwrap();
+
+        // 9 rows of 33, the card's padding (56) and the window's own chrome (36).
+        let (_, height) = calculate_preview_size(&detail, 1600.0, 900.0);
+        assert_eq!(height, 389.0);
     }
 }
