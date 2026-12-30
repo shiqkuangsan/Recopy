@@ -192,6 +192,7 @@ pub async fn paste_clipboard_item(
     if auto_paste.unwrap_or(true) {
         paste_and_hide(&app);
     }
+    mark_used(&db, id);
     Ok(())
 }
 
@@ -208,7 +209,18 @@ pub async fn paste_thumbnail(
         .ok_or("Thumbnail is unavailable")?;
     write_image(&app, bytes).await?;
     paste_and_hide(&app);
+    mark_used(&db, id);
     Ok(())
+}
+
+/// Record the use in the background: a paste must not wait for a busy database.
+fn mark_used(db: &DbPool, id: String) {
+    let pool = db.0.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = queries::mark_used(&pool, &id).await {
+            log::warn!("Recording the use of item {} failed: {}", id, e);
+        }
+    });
 }
 
 /// Send the paste keystroke to the previous app and hide the panel.
@@ -236,6 +248,7 @@ pub async fn paste_as_plain_text(
 
     write_own(tauri_plugin_clipboard_x::write_text(plain_text)).await?;
     paste_and_hide(&app);
+    mark_used(&db, id);
     Ok(())
 }
 

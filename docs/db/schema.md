@@ -44,12 +44,13 @@ settings (key)                                              独立键值表
 | `file_paths` | TEXT | 可空 | 一次复制多个文件时的全部路径（JSON 数组） |
 | `snapshot_dir` | TEXT | 可空 | 临时文件副本所在目录（`app_data/files/` 下），随条目一起删除 |
 | `pixel_hash` | TEXT | 可空 | 图片像素的哈希，同一张图换了封装格式也能去重 |
+| `last_used_at` | TEXT | NOT NULL, DEFAULT `''` | 上次从 Recopy 粘贴或复制的时间，空表示没有；不影响列表顺序 |
 
 **索引：**
 
 | 索引名 | 字段 | 用途 |
 |--------|------|------|
-| `idx_clipboard_items_created_at` | `created_at DESC` | 按日期清理过期记录 |
+| `idx_clipboard_items_created_at` | `created_at DESC` | 初始索引，保留策略已不使用 |
 | `idx_clipboard_items_content_type` | `content_type` | 按类型筛选 |
 | `idx_clipboard_items_content_hash` | `content_hash` | 快速去重查找 |
 | `idx_clipboard_items_is_favorited` | `is_favorited` | 收藏列表查询 |
@@ -121,7 +122,7 @@ settings (key)                                              独立键值表
 | `theme` | `dark` | 主题：`dark` \| `light` \| `system` |
 | `language` | `system` | 语言：`en` \| `zh` \| `system` |
 | `retention_policy` | `unlimited` | 保留策略：`unlimited` \| `days` \| `count` |
-| `retention_days` | `0` | 保留天数（策略为 `days` 时生效） |
+| `retention_days` | `0` | 保留天数（策略为 `days` 时生效），`updated_at` 和 `last_used_at` 都超过才清理 |
 | `retention_count` | `0` | 保留条数（策略为 `count` 时生效） |
 | `max_item_size_mb` | `10` | 单条最大体积限制（1–100 MB） |
 | `close_on_blur` | `true` | 失焦时自动隐藏面板 |
@@ -175,3 +176,5 @@ settings (key)                                              独立键值表
 | `007_image_path_index.sql` | 图片路径索引 |
 | `008_retention_and_dedup_indexes.sql` | 保留策略与去重索引 |
 | `009_item_thumbnails.sql` | 新建 `item_thumbnails` |
+| `010_file_metadata.sql` | 文件类型、多文件路径、副本目录和像素哈希 |
+| `011_last_used_at.sql` | 增加 `last_used_at`，移除不再使用的保留策略索引 |

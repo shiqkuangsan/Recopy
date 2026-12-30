@@ -363,6 +363,39 @@ const RETENTION_COUNT_SNAPSHOTS_SQL: &str = "SELECT snapshot_dir FROM clipboard_
        )
        AND snapshot_dir IS NOT NULL";
 
+/// Not favorited, and neither copied nor used from Recopy in the last `-?1` days.
+macro_rules! expired_condition {
+    () => {
+        "is_favorited = 0
+         AND updated_at < datetime('now', ?1 || ' days')
+         AND last_used_at < datetime('now', ?1 || ' days')"
+    };
+}
+
+pub(crate) const RETENTION_DAYS_IMAGE_PATHS_SQL: &str = concat!(
+    "SELECT image_path FROM clipboard_items WHERE ",
+    expired_condition!(),
+    " AND image_path IS NOT NULL"
+);
+
+const RETENTION_DAYS_SNAPSHOTS_SQL: &str = concat!(
+    "SELECT snapshot_dir FROM clipboard_items WHERE ",
+    expired_condition!(),
+    " AND snapshot_dir IS NOT NULL"
+);
+
+pub(crate) const RETENTION_DAYS_DELETE_SQL: &str =
+    concat!("DELETE FROM clipboard_items WHERE ", expired_condition!());
+
+/// Record that an item was pasted or copied from Recopy.
+pub async fn mark_used(pool: &SqlitePool, id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE clipboard_items SET last_used_at = datetime('now') WHERE id = ?")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Owned paths of the items that the given retention policy would remove.
 pub async fn get_retention_overflow_owned_paths(
     pool: &SqlitePool,
@@ -370,19 +403,10 @@ pub async fn get_retention_overflow_owned_paths(
     days: i64,
     count: i64,
 ) -> Result<Vec<String>, sqlx::Error> {
-    // Images and snapshots are separate queries so that each keeps its covering index.
+    // Images and snapshots are separate queries so that each keeps its index.
     let (sql, bind) = match policy {
         "days" if days > 0 => (
-            [
-                "SELECT image_path FROM clipboard_items
-                 WHERE is_favorited = 0
-                   AND created_at < datetime('now', ? || ' days')
-                   AND image_path IS NOT NULL",
-                "SELECT snapshot_dir FROM clipboard_items
-                 WHERE is_favorited = 0
-                   AND created_at < datetime('now', ? || ' days')
-                   AND snapshot_dir IS NOT NULL",
-            ],
+            [RETENTION_DAYS_IMAGE_PATHS_SQL, RETENTION_DAYS_SNAPSHOTS_SQL],
             -days,
         ),
         "count" if count > 0 => (
@@ -785,23 +809,19 @@ pub async fn cleanup_by_retention(
             let mut tx = pool.begin().await?;
             let days_str = format!("-{}", days);
 
-            sqlx::query(
-                "DELETE FROM item_groups WHERE item_id IN (
-                    SELECT id FROM clipboard_items
-                    WHERE is_favorited = 0
-                    AND created_at < datetime('now', ? || ' days')
-                )",
-            )
+            sqlx::query(concat!(
+                "DELETE FROM item_groups WHERE item_id IN (SELECT id FROM clipboard_items WHERE ",
+                expired_condition!(),
+                ")"
+            ))
             .bind(&days_str)
             .execute(&mut *tx)
             .await?;
 
-            let result = sqlx::query(
-                "DELETE FROM clipboard_items WHERE is_favorited = 0 AND created_at < datetime('now', ? || ' days')",
-            )
-            .bind(&days_str)
-            .execute(&mut *tx)
-            .await?;
+            let result = sqlx::query(RETENTION_DAYS_DELETE_SQL)
+                .bind(&days_str)
+                .execute(&mut *tx)
+                .await?;
 
             tx.commit().await?;
 
@@ -1388,8 +1408,8 @@ mod tests {
             insert_item(&pool, &item).await.unwrap();
         }
 
-        // Backdate created_at of all items to 60 days ago
-        sqlx::query("UPDATE clipboard_items SET created_at = datetime('now', '-60 days')")
+        // Copied for the last time 60 days ago
+        sqlx::query("UPDATE clipboard_items SET created_at = datetime('now', '-60 days'), updated_at = datetime('now', '-60 days')")
             .execute(&pool)
             .await
             .unwrap();
@@ -1418,6 +1438,48 @@ mod tests {
         let remaining = get_items(&pool, None, 10, 0).await.unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].plain_text, "Recent item");
+    }
+
+    #[tokio::test]
+    async fn retention_by_days_goes_by_last_use() {
+        let pool = test_pool().await;
+        for id in ["unused", "copied", "pasted", "pasted-long-ago"] {
+            sqlx::query(
+                "INSERT INTO clipboard_items
+                    (id, content_type, content_hash, image_path, created_at, updated_at)
+                 VALUES (?1, 'image', ?1, ?1, datetime('now', '-60 days'), datetime('now', '-60 days'))",
+            )
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        find_and_bump_by_hash(&pool, "copied").await.unwrap();
+        mark_used(&pool, "pasted").await.unwrap();
+        sqlx::query("UPDATE clipboard_items SET last_used_at = datetime('now', '-40 days') WHERE id = 'pasted-long-ago'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // Pasting leaves the list order alone
+        let first = &get_items(&pool, None, 10, 0).await.unwrap()[0];
+        assert_eq!(first.id, "copied");
+
+        let mut paths = get_retention_overflow_owned_paths(&pool, "days", 30, 0)
+            .await
+            .unwrap();
+        paths.sort();
+        assert_eq!(paths, ["pasted-long-ago", "unused"]);
+        let deleted = cleanup_by_retention(&pool, "days", 30, 0).await.unwrap();
+        assert_eq!(deleted, 2);
+        let mut left: Vec<String> = get_items(&pool, None, 10, 0)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|item| item.id)
+            .collect();
+        left.sort();
+        assert_eq!(left, ["copied", "pasted"]);
     }
 
     #[tokio::test]

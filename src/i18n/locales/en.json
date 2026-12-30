@@ -152,7 +152,7 @@
       "keepDays": "Keep for N days",
       "keepCount": "Keep N items",
       "retentionDays": "Retention Days",
-      "retentionDaysDesc": "Days to keep history",
+      "retentionDaysDesc": "Items not used for this many days are removed",
       "maxItems": "Max Items",
       "maxItemsDesc": "Maximum number of items to keep",
       "maxSize": "Max Item Size",
