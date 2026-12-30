@@ -28,7 +28,7 @@ function TooltipContent({
       <TooltipPrimitive.Content
         sideOffset={sideOffset}
         className={cn(
-          "z-50 rounded-md bg-popover/90 backdrop-blur-sm px-2 py-1 text-xs text-popover-foreground border border-border/50 shadow-md",
+          "z-50 rounded-md bg-popover/90 material-popover backdrop-blur-sm px-2 py-1 text-xs text-popover-foreground border border-border/50 shadow-md",
           "animate-in fade-in-0 zoom-in-95",
           className,
         )}

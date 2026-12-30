@@ -30,6 +30,10 @@ pub fn init_platform(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>>
     // Convert the Tauri window to our custom NSPanel
     let panel = nspanel::convert_to_panel(app.handle(), &window, PanelType::Recopy, Some(handler))?;
 
+    if supports_liquid_glass() {
+        panel.clip_corners(window_radius("main"));
+    }
+
     // Float above Dock (level 20), use MainMenu level (24)
     panel.set_level(PanelLevel::MainMenu.value());
 
@@ -118,6 +122,54 @@ pub fn platform_is_visible(app: &tauri::AppHandle) -> bool {
     rx.recv().unwrap_or(false)
 }
 
+/// Whether this system draws Liquid Glass (macOS 26+). The frontend makes the same
+/// decision from the OS version (`hasLiquidGlass()` in src/lib/glass.ts).
+pub fn supports_liquid_glass() -> bool {
+    objc2::runtime::AnyClass::get(c"NSGlassEffectView").is_some()
+}
+
+/// Corner radius of a floating window. Keep in step with `--radius-panel`,
+/// `--radius-preview` and `--radius-hud` in index.css, which clip the web content.
+fn window_radius(label: &str) -> f64 {
+    match (label, supports_liquid_glass()) {
+        ("hud", true) => 28.0,
+        (_, true) => 24.0,
+        ("hud", false) => 20.0,
+        ("preview", false) => 16.0,
+        (_, false) => 12.0,
+    }
+}
+
+/// Give the settings window the standard macOS 26+ chrome: an empty unified toolbar
+/// brings the toolbar window's corner radius, the matching traffic light position and
+/// a draggable strip above the page's own full-height layout.
+pub fn style_settings_window(window: &tauri::WebviewWindow) {
+    use objc2_app_kit::{NSToolbar, NSWindow, NSWindowToolbarStyle};
+
+    let handle = window.clone();
+    let _ = window.run_on_main_thread(move || {
+        let (Some(mtm), Ok(ptr)) = (MainThreadMarker::new(), handle.ns_window()) else {
+            return;
+        };
+        // SAFETY: Tauri returns this live window's NSWindow, used here on the main thread.
+        let Some(ns_window) = (unsafe { ptr.cast::<NSWindow>().as_ref() }) else {
+            return;
+        };
+        ns_window.setToolbar(Some(&NSToolbar::new(mtm)));
+        ns_window.setToolbarStyle(NSWindowToolbarStyle::Unified);
+    });
+}
+
+/// Sidebar material behind the settings window. The page paints its content pane
+/// opaque, so only the sidebar shows it, as in a standard split view.
+pub fn settings_effects() -> tauri::utils::config::WindowEffectsConfig {
+    tauri::utils::config::WindowEffectsConfig {
+        effects: vec![tauri::window::Effect::Sidebar],
+        state: Some(tauri::window::EffectState::FollowsWindowActiveState),
+        ..Default::default()
+    }
+}
+
 /// Background for Recopy's floating windows: Liquid Glass (`NSGlassEffectView`)
 /// on macOS 26+, and the classic `fallback` material on macOS 15 and below.
 /// Tauri tries the glass style first and falls back when AppKit lacks it.
@@ -128,7 +180,7 @@ pub fn platform_is_visible(app: &tauri::AppHandle) -> bool {
 /// throws "Cannot remove an observer ... because it is not registered".
 pub fn glass_effects(
     fallback: tauri::window::Effect,
-    radius: f64,
+    label: &str,
 ) -> tauri::utils::config::WindowEffectsConfig {
     use tauri::window::{Effect, EffectState};
 
@@ -136,7 +188,7 @@ pub fn glass_effects(
         effects: vec![Effect::LiquidGlassRegular, fallback],
         // Only the fallback material reads `state`; glass ignores it.
         state: Some(EffectState::Active),
-        radius: Some(radius),
+        radius: Some(window_radius(label)),
         color: None,
         // Whole-window backgrounds, not controls: no glass press response (macOS 27+).
         interactive: false,
@@ -152,10 +204,14 @@ pub fn init_hud_panel(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>
 
     let panel = nspanel::convert_to_panel(app.handle(), &window, PanelType::Recopy, None)?;
 
+    if supports_liquid_glass() {
+        panel.clip_corners(window_radius("hud"));
+    }
+
     // After the panel conversion (see glass_effects). Dark default;
     // update_window_effects_for_theme() swaps the fallback material for the
     // light theme once settings are loaded.
-    let _ = window.set_effects(glass_effects(tauri::window::Effect::HudWindow, 20.0));
+    let _ = window.set_effects(glass_effects(tauri::window::Effect::HudWindow, "hud"));
 
     // Float above the main panel
     panel.set_level(PanelLevel::MainMenu.value() + 1);
@@ -220,9 +276,13 @@ pub fn init_preview_panel(app: &tauri::App) -> Result<(), Box<dyn std::error::Er
 
     let panel = nspanel::convert_to_panel(app.handle(), &window, PanelType::Preview, None)?;
 
+    if supports_liquid_glass() {
+        panel.clip_corners(window_radius("preview"));
+    }
+
     // After the panel conversion (see glass_effects); tauri.conf.json only
     // gives the preview a classic material, which is safe to swizzle under.
-    let _ = window.set_effects(glass_effects(tauri::window::Effect::HudWindow, 16.0));
+    let _ = window.set_effects(glass_effects(tauri::window::Effect::HudWindow, "preview"));
 
     // Float above the main panel
     panel.set_level(PanelLevel::MainMenu.value() + 1);

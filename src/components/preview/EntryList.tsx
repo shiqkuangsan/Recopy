@@ -10,7 +10,7 @@ export function EntryList({ entries }: { entries: NonNullable<FilePreview["entri
   const hidden = total === null ? null : total - items.length;
 
   return (
-    <div className="h-full overflow-y-auto rounded-xl bg-preview-surface px-3 py-2">
+    <div className="h-full overflow-y-auto rounded-xl glass:rounded-[16px] bg-preview-surface px-3 py-2">
       {total === 0 && (
         <p className="py-8 text-center text-sm text-muted-foreground">{t("preview.emptyFolder")}</p>
       )}

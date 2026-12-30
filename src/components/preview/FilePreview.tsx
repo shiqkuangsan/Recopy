@@ -30,7 +30,7 @@ export function FilePreview({ detail, closing }: { detail: ItemDetail; closing: 
             title={detail.file_name}
             // Keys typed into the viewer never reach us; Space and Esc must close again.
             onMouseLeave={(event) => event.currentTarget.blur()}
-            className="h-full w-full rounded-md border-0 bg-white"
+            className="h-full w-full rounded-md glass:rounded-[16px] border-0 bg-white"
           />
         );
       case "page":
@@ -100,7 +100,7 @@ function Media({
       poster={poster ?? undefined}
       controls
       preload="metadata"
-      className="h-full w-full rounded-md bg-black/80"
+      className="h-full w-full rounded-md glass:rounded-[16px] bg-black/80"
       onError={() => setFailed(true)}
     />
   );

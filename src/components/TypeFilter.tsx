@@ -33,6 +33,7 @@ export function TypeFilter({ iconOnly = false }: TypeFilterProps) {
     const btn = (
       <button
         key={f.value}
+        aria-pressed={filterType === f.value}
         {...createPressActionHandlers<HTMLButtonElement>(() => {
           if (filterType === f.value) {
             setSelectedIndex(0);
@@ -40,10 +41,10 @@ export function TypeFilter({ iconOnly = false }: TypeFilterProps) {
             setFilterType(f.value);
           }
         })}
-        className={`${iconOnly ? "p-1.5" : "px-2 py-1"} text-sm rounded-md transition-colors cursor-pointer focus:outline-none
+        className={`${iconOnly ? "p-1.5" : "px-2 py-1 glass:px-2.5"} text-sm rounded-control transition-colors cursor-pointer focus:outline-none
           ${
             filterType === f.value
-              ? "bg-primary text-primary-foreground"
+              ? "bg-segment text-segment-foreground"
               : "text-chrome hover:text-chrome-strong hover:bg-muted/50"
           }`}
       >
@@ -64,10 +65,14 @@ export function TypeFilter({ iconOnly = false }: TypeFilterProps) {
   if (iconOnly) {
     return (
       <TooltipProvider>
-        <div className="flex gap-0.5">{buttons}</div>
+        <div className="flex w-fit gap-0.5 rounded-control bg-track p-(--track-inset)">
+          {buttons}
+        </div>
       </TooltipProvider>
     );
   }
 
-  return <div className="flex gap-0.5">{buttons}</div>;
+  return (
+    <div className="flex w-fit gap-0.5 rounded-control bg-track p-(--track-inset)">{buttons}</div>
+  );
 }

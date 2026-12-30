@@ -16,7 +16,7 @@ export function ViewTabs() {
   const setSelectedIndex = useClipboardStore((s) => s.setSelectedIndex);
 
   return (
-    <div className="flex gap-0.5">
+    <div className="flex gap-0.5 rounded-control bg-track p-(--track-inset)">
       {TABS.map((tab) => {
         const Icon = tab.icon;
         const pressHandlers = createPressActionHandlers<HTMLButtonElement>(() => {
@@ -29,8 +29,9 @@ export function ViewTabs() {
         return (
           <button
             key={tab.value}
+            aria-pressed={viewMode === tab.value}
             {...pressHandlers}
-            className={`flex items-center gap-1 px-2.5 py-1.5 text-sm rounded-md transition-colors cursor-pointer focus:outline-none
+            className={`flex items-center gap-1 px-2.5 py-1.5 glass:py-1 text-sm rounded-control transition-colors cursor-pointer focus:outline-none
               ${
                 viewMode === tab.value
                   ? "text-foreground bg-overlay"

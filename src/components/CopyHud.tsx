@@ -32,16 +32,16 @@ export function CopyHudView({ isMac, playKey = 0, leaving = false }: CopyHudView
     <div
       data-testid="copy-hud-root"
       className={`window-surface ${rootClassName}`}
-      style={{ "--window-radius": "20px" } as React.CSSProperties}
+      style={{ "--window-radius": "var(--radius-hud)" } as React.CSSProperties}
     >
       <div key={playKey} data-testid="copy-hud-surface" className={surfaceClassName}>
         <Check
-          className={`${isMac ? "text-foreground/70" : "text-foreground/90"} drop-shadow-lg`}
+          className={`${isMac ? "text-foreground/70" : "text-foreground/90"} drop-shadow-lg glass:drop-shadow-none glass:text-foreground`}
           size={52}
           strokeWidth={2.5}
         />
         <span
-          className={`${isMac ? "text-foreground/70" : "text-foreground/90"} text-xl font-semibold mt-2 drop-shadow-lg`}
+          className={`${isMac ? "text-foreground/70" : "text-foreground/90"} text-xl font-semibold mt-2 drop-shadow-lg glass:text-base glass:drop-shadow-none glass:text-foreground`}
         >
           {t("context.copied")}
         </span>

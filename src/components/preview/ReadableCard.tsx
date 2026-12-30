@@ -87,7 +87,7 @@ export function ReadableCard({ itemId, children }: { itemId: string; children: R
     <div className="w-full h-full p-3">
       <div
         ref={contentRef}
-        className="w-full h-full overflow-y-auto rounded-xl bg-preview-surface p-4 select-text cursor-text"
+        className="w-full h-full overflow-y-auto rounded-xl glass:rounded-[12px] bg-preview-surface p-4 select-text cursor-text"
       >
         {children}
       </div>

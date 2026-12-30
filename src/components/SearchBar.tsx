@@ -103,7 +103,11 @@ export function SearchBar() {
       }}
     >
       <PopoverAnchor asChild>
-        <div className="relative flex items-center w-64">
+        <div
+          className={`relative flex items-center w-64 ${
+            panelPosition === "left" || panelPosition === "right" ? "glass:w-full" : ""
+          }`}
+        >
           <Search size={14} className="absolute left-2.5 text-chrome-muted pointer-events-none" />
           <Input
             ref={inputRef}
@@ -161,7 +165,7 @@ export function SearchBar() {
               triggerSearch(e.currentTarget.value);
             }}
             placeholder={t("search.placeholder")}
-            className="bg-input/60 border-border/50 rounded-lg py-1.5 pl-8 pr-7 h-auto text-sm text-chrome-strong placeholder:text-chrome-muted"
+            className="bg-input/60 border-border/50 rounded-lg glass:rounded-full glass:bg-input py-1.5 pl-8 pr-7 h-auto text-sm text-chrome-strong placeholder:text-chrome-muted"
           />
           {searchQuery.trim() && (
             <Button
@@ -225,7 +229,7 @@ export function SearchBar() {
                   variant={query === activeQuery ? "secondary" : "ghost"}
                   size="sm"
                   tabIndex={-1}
-                  className="w-full justify-start"
+                  className="w-full justify-start rounded-item!"
                   title={query}
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => applyHistory(query)}

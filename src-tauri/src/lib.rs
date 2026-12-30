@@ -173,6 +173,7 @@ pub fn run() {
             clip_cmd::unregister_shortcut,
             clip_cmd::register_shortcut,
             clip_cmd::open_url,
+            clip_cmd::show_context_menu,
             clip_cmd::open_settings_window,
             clip_cmd::show_preview_window,
             clip_cmd::hide_preview_window,
@@ -914,8 +915,26 @@ pub fn open_settings_window_impl(app: &tauri::AppHandle, window_theme: Option<ta
         Some(color) => builder.background_color(color),
         None => builder,
     };
+    #[cfg(target_os = "macos")]
+    let builder = if platform::supports_liquid_glass() {
+        let builder = builder
+            .transparent(true)
+            .title_bar_style(tauri::TitleBarStyle::Overlay)
+            .hidden_title(true);
+        if cached_setting(app, "vibrancy", "true") != "false" {
+            builder.effects(platform::settings_effects())
+        } else {
+            builder
+        }
+    } else {
+        builder
+    };
     let window = match builder.build() {
         Ok(w) => {
+            #[cfg(target_os = "macos")]
+            if platform::supports_liquid_glass() {
+                platform::style_settings_window(&w);
+            }
             let _ = w.set_focus();
             w
         }

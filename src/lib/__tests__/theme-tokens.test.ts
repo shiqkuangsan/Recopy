@@ -70,4 +70,13 @@ describe("theme tokens", () => {
     const alpha = Number(themes.light.get("color-selected")?.match(/\/\s*([\d.]+)\)/)?.[1]);
     expect(alpha).toBeGreaterThanOrEqual(0.9);
   });
+
+  it("keeps the Liquid Glass palettes in step and dims the glass behind the text", () => {
+    const dark = tokens(block('html[data-glass="on"][data-theme="dark"]'));
+    const light = tokens(block('html[data-glass="on"][data-theme="light"]'));
+    for (const token of [...SEMANTIC, "color-scrim"]) {
+      expect(dark.has(token), `dark ${token}`).toBe(true);
+      expect(light.has(token), `light ${token}`).toBe(true);
+    }
+  });
 });

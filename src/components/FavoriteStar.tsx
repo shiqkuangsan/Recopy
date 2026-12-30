@@ -19,7 +19,7 @@ export function FavoriteStar({ itemId, isFavorited }: FavoriteStarProps) {
     <button
       type="button"
       onClick={handleClick}
-      className={`flex size-6 items-center justify-center rounded-md transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring ${isFavorited ? "text-yellow-500" : "text-muted-foreground hover:text-foreground"}`}
+      className={`flex size-6 items-center justify-center rounded-md glass:rounded-full transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring ${isFavorited ? "text-yellow-500" : "text-muted-foreground hover:text-foreground"}`}
       aria-label={isFavorited ? "Remove from favorites" : "Add to favorites"}
       title={isFavorited ? "Remove from favorites" : "Add to favorites"}
     >

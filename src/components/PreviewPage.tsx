@@ -129,10 +129,14 @@ export function PreviewPage() {
 
   return (
     <div
-      className={`preview-content window-surface ${closing ? "preview-exit" : "preview-enter"} h-screen w-screen`}
-      style={{ "--window-radius": "16px" } as React.CSSProperties}
+      className="window-surface h-screen w-screen"
+      style={{ "--window-radius": "var(--radius-preview)" } as React.CSSProperties}
     >
-      <PreviewContent detail={detail} closing={closing} />
+      <div
+        className={`preview-content ${closing ? "preview-exit" : "preview-enter"} h-full w-full`}
+      >
+        <PreviewContent detail={detail} closing={closing} />
+      </div>
     </div>
   );
 }
@@ -206,11 +210,13 @@ function WithTitleBar({
 }) {
   return (
     <div className="flex flex-col w-full h-full">
-      <div className="shrink-0 flex items-center px-3 py-1.5">
+      <div className="shrink-0 flex items-center px-3 glass:px-4 py-1.5">
         <span className="text-xs font-medium text-foreground/70 truncate flex-1">{title}</span>
         <span className="text-xs text-muted-foreground shrink-0 ml-2">{info}</span>
       </div>
-      <div className="flex-1 min-h-0 overflow-hidden px-2 pb-2 rounded-b-xl">{children}</div>
+      <div className="flex-1 min-h-0 overflow-hidden px-2 pb-2 rounded-b-xl glass:rounded-b-[16px]">
+        {children}
+      </div>
     </div>
   );
 }

@@ -46,6 +46,7 @@ Tauri v2 **cross-platform** desktop app: **React 19 frontend** communicating wit
 | `clipboard/preview.rs`, `text.rs` | What the preview window shows for a file; text encoding detection |
 | `platform/files/` | System file types, thumbnails, open and reveal per platform (Quick Look Thumbnailing / Shell) |
 | `platform/macos.rs` | NSPanel integration — floating non-activating panel, HUD panel, main-thread dispatch for AppKit |
+| `platform/context_menu.rs` | Native `NSMenu` for the clipboard card context menu |
 | `platform/fallback.rs` | Stubs for non-macOS platforms |
 
 ### Frontend (src/)
@@ -122,6 +123,14 @@ Persisted to SQLite `settings` table. Frontend manages via `settings-store.ts`, 
 - Tailwind CSS v4 with `@theme` custom properties in `src/index.css`
 - `html[data-theme="light"|"dark"]` controls active palette
 - Persisted to DB `settings` table, default follows system `prefers-color-scheme`
+
+### Liquid Glass (macOS 26+)
+
+- Active when `NSGlassEffectView` exists: Rust `supports_liquid_glass()`, frontend `html[data-glass="on"]` (`src/lib/glass.ts`). Windows and macOS 15 and below keep the classic look
+- Glass values live in the `html[data-glass="on"]` token blocks of `src/index.css`; component exceptions use the `glass:` variant. Use the role radii (`rounded-control/item/card/popover`) for shapes
+- One sheet of native glass per window, dimmed by `--color-scrim` on `.window-surface`. Content on it uses fills, never another glass layer
+- Window radii exist twice, in `window_radius()` (platform/macos.rs) and `--radius-panel/preview/hud`; a test compares them
+- The card context menu is a native `NSMenu` on macOS (`platform/context_menu.rs`) and Radix elsewhere; add new actions to both lists in `ItemContextMenu.tsx`
 
 ### i18n
 
