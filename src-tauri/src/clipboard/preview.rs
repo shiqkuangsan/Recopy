@@ -15,6 +15,9 @@ const MAX_ENTRIES: usize = 300;
 const MAX_FOLDER_SCAN: usize = 10_000;
 /// Tarballs have no index: listing one means reading through it, up to this much.
 const MAX_TAR_BYTES: u64 = 64 * 1024 * 1024;
+/// A ZIP's index is read as a whole and takes several times its size in memory. This is
+/// enough for 100,000 files with long names; larger archives are not listed.
+const MAX_ZIP_INDEX_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -300,7 +303,10 @@ fn list_archive(path: &Path) -> Option<Entries> {
         };
         list_tar(tar::Archive::new(unpacked).entries().ok()?)
     } else {
-        list_zip(file)
+        list_zip(Budget {
+            inner: file,
+            left: MAX_ZIP_INDEX_BYTES,
+        })
     }
 }
 
@@ -605,6 +611,17 @@ mod tests {
         assert_eq!(preview.entries.unwrap().items[0].name, name);
         let preview = dir.preview("b.zip", &stored_zip(b"first\npart.txt"));
         assert_eq!(preview.entries.unwrap().items[0].name, "first\npart.txt");
+    }
+
+    #[test]
+    fn a_zip_with_an_oversized_index_is_not_listed() {
+        let zip = stored_zip(b"a.txt");
+        let list = |left| {
+            let inner = std::io::Cursor::new(&zip);
+            list_zip(Budget { inner, left })
+        };
+        assert_eq!(list(10_000).unwrap().total, Some(1));
+        assert!(list(60).is_none());
     }
 
     #[test]
