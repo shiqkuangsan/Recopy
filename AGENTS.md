@@ -38,8 +38,13 @@ Tauri v2 **cross-platform** desktop app: **React 19 frontend** communicating wit
 |--------|---------|
 | `lib.rs` | App setup: plugin registration, tray menu (i18n), window management, global shortcut, clipboard monitor, blur-to-hide |
 | `commands/clipboard.rs` | All Tauri IPC commands: CRUD, paste, favorites, settings, shortcut register/unregister, HUD |
+| `commands/files.rs` | File items: thumbnails, preview data, source status, open / reveal |
 | `db/` | SQLite via SQLx — `models.rs` (types), `queries.rs` (SQL), `mod.rs` (pool init + migrations) |
 | `clipboard/mod.rs` | Utilities: SHA-256 hashing, thumbnail generation (400px, async for files), original image storage |
+| `clipboard/file_kind.rs` | The only place that decides what type a file is (name → system → bytes); stored as `file_kind` |
+| `clipboard/files.rs` | File capture: temporary files within the size limit are copied to `app_data/files/`, everything else is a path reference |
+| `clipboard/preview.rs`, `text.rs` | What the preview window shows for a file; text encoding detection |
+| `platform/files/` | System file types, thumbnails, open and reveal per platform (Quick Look Thumbnailing / Shell) |
 | `platform/macos.rs` | NSPanel integration — floating non-activating panel, HUD panel, main-thread dispatch for AppKit |
 | `platform/context_menu.rs` | Native `NSMenu` for the clipboard card context menu |
 | `platform/fallback.rs` | Stubs for non-macOS platforms |
@@ -50,10 +55,11 @@ Tauri v2 **cross-platform** desktop app: **React 19 frontend** communicating wit
 |--------|---------|
 | `App.tsx` | Router: main panel / settings (`?page=settings`) / HUD (`?page=hud`) / preview (`?page=preview`). Panel animation state machine |
 | `stores/` | Zustand stores — `clipboard-store` (items, search, filters), `settings-store` (theme, language, shortcut, retention, panel_position), `toast-store`, `update-store` |
-| `components/` | UI: ClipboardList, ClipboardCard, SearchBar, TypeFilter, ViewTabs, TextCard/ImageCard/FileCard/RichTextCard/LinkCard, ItemContextMenu, SettingsPage, PreviewPage, CopyHud, UpdateBanner |
+| `components/` | UI: ClipboardList, ClipboardCard, SearchBar, TypeFilter, ViewTabs, TextCard/ImageCard/FileCard/RichTextCard/LinkCard, ItemContextMenu, SettingsPage, PreviewPage, CopyHud, UpdateBanner. `components/preview/` holds one view per file preview mode |
 | `hooks/useKeyboardNav.ts` | Arrow keys (group-aware ↑↓), Enter (paste), Cmd+C (copy), Cmd+F (search), Cmd+, (settings), Escape (hide) |
 | `hooks/useThumbnail.ts` | Lazy-load thumbnails on demand from backend |
-| `lib/paste.ts` | `pasteItem()` / `copyToClipboard()` — invokes Rust paste commands |
+| `hooks/useFileStatus.ts` | Asks the backend whether an item's source files still exist |
+| `lib/paste.ts` | `pasteItem()` / `copyToClipboard()` — invokes Rust paste commands, shows a toast and resolves to `false` on failure |
 | `i18n/` | react-i18next config + locale JSONs (zh, en) |
 
 ### Windows
@@ -62,7 +68,7 @@ Tauri v2 **cross-platform** desktop app: **React 19 frontend** communicating wit
 |--------|------|----------|
 | Main panel | Configurable position: bottom/top (full-width × 380px), left/right (380px × full-height) | NSPanel, non-activating, always-on-top, blur-to-hide (configurable), resizable in top/bottom modes |
 | Settings | 720×560 (min 600×440), centered | Resizable. Re-registers global shortcut on close |
-| Preview | 600×480, adjacent to main panel | Non-activating NSPanel, Quick Look for clipboard items |
+| Preview | Sized to its content, adjacent to main panel | Non-activating NSPanel, Quick Look for clipboard items |
 | HUD | 140×140, centered | Non-activating NSPanel, 800ms auto-hide, copy feedback |
 
 ### Paste Flow (critical path)
@@ -83,13 +89,16 @@ The main window is converted to NSPanel for non-activating floating behavior. **
 ClipboardItem: id (UUID), content_type (plain_text|rich_text|image|file|link),
   plain_text, rich_content?, thumbnail? (binary), image_path? (original file),
   file_path?, file_name?, source_app, source_app_name,
-  content_size, content_hash (SHA-256), is_favorited, created_at, updated_at
+  content_size, content_hash (SHA-256), is_favorited, created_at, updated_at,
+  file_kind, file_paths? (JSON, several files), snapshot_dir? (kept copies), pixel_hash? (images)
 ```
 
 - Images: original saved to `app_data/images/YYYY-MM/{uuid}.png`, thumbnail (400px) stored as blob in DB
 - File thumbnails: generated async in background, avoids blocking clipboard processing
-- Dedup: SHA-256 hash check before insert — duplicates bump `updated_at` instead
-- Size limit: configurable max_item_size_mb (default 10MB), directories and oversized files auto-skipped
+- Files copied together form one item. Files, folders and app bundles are stored as path references
+- Temporary files: a lone picture becomes an image item, others are copied to `app_data/files/` and removed with their item. Above the size limit (all of them together) they stay path references
+- Dedup: SHA-256 hash check before insert (images also by pixels) — duplicates bump `updated_at` instead
+- Size limit: configurable max_item_size_mb (default 10MB) applies to what Recopy stores itself, not to referenced files
 
 ### Settings System
 

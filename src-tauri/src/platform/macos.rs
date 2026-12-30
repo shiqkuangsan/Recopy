@@ -342,11 +342,8 @@ pub fn platform_hide_preview(app: &tauri::AppHandle) {
 /// Focus restoration/paste must only run after this function succeeds.
 pub async fn platform_write_image_to_pasteboard(
     app: &tauri::AppHandle,
-    path: &str,
+    bytes: Vec<u8>,
 ) -> Result<(), String> {
-    let bytes = tokio::fs::read(path)
-        .await
-        .map_err(|e| format!("Failed to read image file: {}", e))?;
     let (send, receive) = tokio::sync::oneshot::channel();
     app.run_on_main_thread(move || {
         // Avoid a queued clipboard mutation after its caller was cancelled.

@@ -8,6 +8,8 @@ const ALLOWED_TAGS = [
   "u",
   "strong",
   "em",
+  "del",
+  "hr",
   "span",
   "div",
   "ul",
@@ -112,13 +114,14 @@ function keepsReadableColor(value: string, theme: "light" | "dark") {
  *   while readable ones such as syntax highlighting are kept.
  */
 export function sanitizeRichTextHtml(html: string, theme: "light" | "dark") {
-  const sanitized = DOMPurify.sanitize(html, {
+  const body = DOMPurify.sanitize(html, {
     ALLOWED_TAGS,
     ALLOWED_ATTR: ["href", "src", "alt", "class", "style"],
+    RETURN_DOM: true,
   });
 
-  return sanitized.replace(/style="([^"]*)"/g, (_, styles: string) => {
-    const filtered = styles
+  for (const element of body.querySelectorAll("[style]")) {
+    const filtered = (element.getAttribute("style") ?? "")
       .split(";")
       .filter((declaration) => {
         const separator = declaration.indexOf(":");
@@ -133,6 +136,8 @@ export function sanitizeRichTextHtml(html: string, theme: "light" | "dark") {
       })
       .join(";")
       .trim();
-    return filtered ? `style="${filtered}"` : "";
-  });
+    if (filtered) element.setAttribute("style", filtered);
+    else element.removeAttribute("style");
+  }
+  return body.innerHTML;
 }

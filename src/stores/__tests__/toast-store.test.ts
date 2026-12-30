@@ -30,19 +30,19 @@ describe("useToastStore", () => {
       expect(state.visible).toBe(true);
     });
 
-    it("should auto-hide after 1500ms", () => {
+    it("should auto-hide after 2500ms", () => {
       useToastStore.getState().show("Temporary message");
 
       expect(useToastStore.getState().visible).toBe(true);
 
-      vi.advanceTimersByTime(1499);
+      vi.advanceTimersByTime(2499);
       expect(useToastStore.getState().visible).toBe(true);
 
       vi.advanceTimersByTime(1);
       expect(useToastStore.getState().visible).toBe(false);
     });
 
-    it("should allow second call to update message while first timer is pending", () => {
+    it("should give a second message its full time while the first timer is pending", () => {
       useToastStore.getState().show("First");
       vi.advanceTimersByTime(1000);
 
@@ -50,20 +50,22 @@ describe("useToastStore", () => {
       expect(useToastStore.getState().message).toBe("Second");
       expect(useToastStore.getState().visible).toBe(true);
 
-      vi.advanceTimersByTime(500);
+      vi.advanceTimersByTime(2499);
+      expect(useToastStore.getState().visible).toBe(true);
+      vi.advanceTimersByTime(1);
       expect(useToastStore.getState().visible).toBe(false);
     });
 
     it("should re-show after first timer hides", () => {
       useToastStore.getState().show("First");
-      vi.advanceTimersByTime(1500);
+      vi.advanceTimersByTime(2500);
       expect(useToastStore.getState().visible).toBe(false);
 
       useToastStore.getState().show("Second");
       expect(useToastStore.getState().visible).toBe(true);
       expect(useToastStore.getState().message).toBe("Second");
 
-      vi.advanceTimersByTime(1500);
+      vi.advanceTimersByTime(2500);
       expect(useToastStore.getState().visible).toBe(false);
     });
 

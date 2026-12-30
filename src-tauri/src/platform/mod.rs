@@ -16,12 +16,31 @@ pub use macos::*;
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]
-pub use windows::*;
+pub use self::windows::*;
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 mod fallback;
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub use fallback::*;
+
+pub mod files;
+
+/// GDI hands out premultiplied BGRA, or BGR with the alpha left at zero.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn bgra_to_rgba(pixels: &mut [u8]) {
+    let opaque = pixels.iter().skip(3).step_by(4).all(|&alpha| alpha == 0);
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+        if opaque {
+            pixel[3] = 255;
+        } else if pixel[3] > 0 {
+            let alpha = u32::from(pixel[3]);
+            for channel in &mut pixel[..3] {
+                *channel = (u32::from(*channel) * 255 / alpha).min(255) as u8;
+            }
+        }
+    }
+}
 
 /// Window-level motion timings, kept in step with the CSS animations in index.css.
 pub mod motion {
@@ -52,6 +71,7 @@ pub struct MenuEntry {
     pub label: String,
     /// SF Symbol name.
     pub symbol: String,
+    pub enabled: bool,
 }
 
 /// Run `f` inside an Objective-C autorelease pool on macOS (no-op elsewhere).
@@ -159,6 +179,16 @@ mod tests {
         FrameOffsets, RectI32, outer_rect_for_visible_rect, preview_top_inset_for_target,
         should_hide_after_recopy_focus_check,
     };
+
+    #[test]
+    fn gdi_pixels_become_straight_rgba() {
+        let mut translucent = [50, 100, 128, 128, 0, 0, 0, 0];
+        super::bgra_to_rgba(&mut translucent);
+        assert_eq!(translucent, [255, 199, 99, 128, 0, 0, 0, 0]);
+        let mut no_alpha = [1, 2, 3, 0, 4, 5, 6, 0];
+        super::bgra_to_rgba(&mut no_alpha);
+        assert_eq!(no_alpha, [3, 2, 1, 255, 6, 5, 4, 255]);
+    }
 
     #[test]
     fn preview_top_inset_is_zero_when_safe_top_is_not_reserved() {

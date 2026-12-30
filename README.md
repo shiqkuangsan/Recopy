@@ -61,7 +61,8 @@ Download the latest `.dmg` or `.exe` from the [Releases](https://github.com/shiq
 
 - **Full-type support** — Plain text, rich text, images, files, and links
 - **Instant recall** — `Cmd/Ctrl+Shift+V` to summon, arrow keys to navigate, Enter to paste, `Cmd/Ctrl+1–9` for quick paste
-- **Quick Look preview** — Press Space to preview any item with Finder-style zoom animation
+- **Quick Look preview** — Press Space to preview any item with Finder-style zoom animation, including PDF, video, audio, Office, code, Markdown, CSV, archives and folders
+- **Dependable files** — Several files stay one item, temporary files within the size limit are kept, and a missing source is marked before you paste
 - **Flexible layout** — Panel docks to any screen edge (bottom/top/left/right), with grouped or single-row browsing for top/bottom layouts
 - **Smart dedup** — SHA-256 hash prevents duplicate entries, bumps latest to top
 - **Ranked fuzzy search** — Multi-keyword AND matching across text, file names, and source apps; exact and ordered matches rise to the top

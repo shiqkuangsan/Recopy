@@ -3,9 +3,10 @@ import { useTranslation } from "react-i18next";
 import type { ClipboardItem } from "../lib/types";
 import { relativeTime, formatSize } from "../lib/time";
 import { createPressActionHandlers } from "../lib/press-action";
-import { File, FileArchive, FileImage, FileCode, FileText } from "lucide-react";
+import { useFileStatus } from "../hooks/useFileStatus";
 import { useThumbnail } from "../hooks/useThumbnail";
 import { getCardSurfaceClassName } from "../lib/panel-style";
+import { FileKindIcon } from "./FileKindIcon";
 
 interface FileCardProps {
   item: ClipboardItem;
@@ -13,30 +14,36 @@ interface FileCardProps {
   onClick: () => void;
 }
 
-const IMAGE_EXTS = new Set([
-  "png",
-  "jpg",
-  "jpeg",
-  "gif",
-  "webp",
-  "svg",
-  "bmp",
-  "ico",
-  "tiff",
-  "tif",
-]);
+/** Kinds that have nothing to show beyond their icon. */
+const WITHOUT_THUMBNAIL = new Set(["", "text", "folder", "archive"]);
 
 export function FileCard({ item, selected, onClick }: FileCardProps) {
   const { t } = useTranslation();
   const pressHandlers = createPressActionHandlers<HTMLDivElement>(onClick, {
     enableKeyboardHandler: true,
   });
+  const kind = item.file_kind ?? "";
+  const count = item.file_count ?? 1;
   const fileName = item.file_name || item.file_path || t("card.unknownFile");
-  const ext = fileName.split(".").pop()?.toLowerCase() || "";
+  const extension =
+    kind === "folder" || count > 1 ? "" : (/[^.]\.([^./\\]+)$/.exec(fileName)?.[1] ?? "");
+  const label =
+    count > 1
+      ? t("card.fileCount", { count })
+      : kind && kind !== "multiple"
+        ? t(`fileKind.${kind}`)
+        : t("card.file");
 
-  // Only fetch thumbnail for image files
-  const isImageFile = IMAGE_EXTS.has(ext);
-  const thumbnailUrl = useThumbnail(isImageFile ? item.id : null, item);
+  const thumbnailUrl = useThumbnail(WITHOUT_THUMBNAIL.has(kind) ? null : item.id, item);
+  const status = useFileStatus(item);
+  const missing =
+    !status || status.missing === 0
+      ? null
+      : status.missing < status.total
+        ? t("card.partlyMissing", { missing: status.missing })
+        : t("card.sourceMissing");
+  // Folders and app bundles have no size of their own.
+  const size = item.content_size ? formatSize(item.content_size) : "";
 
   return (
     <div
@@ -46,9 +53,9 @@ export function FileCard({ item, selected, onClick }: FileCardProps) {
       className={getCardSurfaceClassName(selected)}
     >
       <div className="flex items-center gap-1.5 text-muted-foreground min-h-6 pr-[84px]">
-        <File size={13} />
-        <span className="text-sm">{t("card.file")}</span>
-        {thumbnailUrl && <span className="text-sm ml-auto">{formatSize(item.content_size)}</span>}
+        <FileKindIcon kind={kind} size={13} className="shrink-0" />
+        <span className="text-sm truncate">{label}</span>
+        {thumbnailUrl && <span className="text-sm ml-auto shrink-0">{size}</span>}
       </div>
       <NoteTitle title={item.note_title} />
       {thumbnailUrl ? (
@@ -57,7 +64,7 @@ export function FileCard({ item, selected, onClick }: FileCardProps) {
             <img
               src={thumbnailUrl}
               alt={fileName}
-              className="max-w-full max-h-full object-contain"
+              className={`max-w-full max-h-full object-contain ${missing ? "opacity-60" : ""}`}
             />
           </div>
           <div className="text-sm text-muted-foreground truncate" title={fileName}>
@@ -66,53 +73,25 @@ export function FileCard({ item, selected, onClick }: FileCardProps) {
         </>
       ) : (
         <div className="flex items-center gap-3 py-2">
-          <FileIcon ext={ext} />
+          <FileKindIcon
+            kind={kind}
+            size={28}
+            className={`shrink-0 ${missing ? "text-muted-foreground" : "text-primary"}`}
+          />
           <div className="min-w-0">
-            <p className="text-sm text-foreground truncate" title={fileName}>
+            <p className="text-sm text-foreground truncate" title={item.plain_text || fileName}>
               {fileName}
             </p>
-            <p className="text-sm text-muted-foreground">
-              {formatSize(item.content_size)}
-              {ext && ` \u00B7 .${ext}`}
+            <p className="text-sm text-muted-foreground truncate">
+              {[size, extension && `.${extension.toLowerCase()}`].filter(Boolean).join(" \u00B7 ")}
             </p>
           </div>
         </div>
       )}
-      <div className="flex items-center justify-end text-sm text-muted-foreground mt-auto pt-1.5">
-        <span>{relativeTime(item.updated_at)}</span>
+      <div className="flex items-center justify-end gap-2 text-sm text-muted-foreground mt-auto pt-1.5">
+        {missing && <span className="mr-auto truncate text-warning">{missing}</span>}
+        <span className="shrink-0">{relativeTime(item.updated_at)}</span>
       </div>
     </div>
   );
-}
-
-const IMAGE_EXT_LIST = ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico"];
-const CODE_EXT_LIST = [
-  "ts",
-  "tsx",
-  "js",
-  "jsx",
-  "py",
-  "rs",
-  "go",
-  "java",
-  "c",
-  "cpp",
-  "h",
-  "css",
-  "html",
-  "json",
-  "yaml",
-  "yml",
-  "toml",
-];
-const ARCHIVE_EXT_LIST = ["zip", "tar", "gz", "rar", "7z", "bz2"];
-const TEXT_EXT_LIST = ["txt", "md", "doc", "docx", "pdf", "rtf"];
-
-function FileIcon({ ext }: { ext: string }) {
-  const props = { size: 28, className: "text-primary shrink-0" };
-  if (IMAGE_EXT_LIST.includes(ext)) return <FileImage {...props} />;
-  if (CODE_EXT_LIST.includes(ext)) return <FileCode {...props} />;
-  if (ARCHIVE_EXT_LIST.includes(ext)) return <FileArchive {...props} />;
-  if (TEXT_EXT_LIST.includes(ext)) return <FileText {...props} />;
-  return <File {...props} />;
 }

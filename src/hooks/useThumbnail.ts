@@ -36,6 +36,16 @@ function lruSet(key: string, value: string): void {
   }
 }
 
+/** Fetch thumbnails again when next asked: that of one item, or all of this window's. */
+export function forgetThumbnails(id?: string): void {
+  for (const key of id === undefined ? [...thumbnailCache.keys()] : [id]) {
+    const url = thumbnailCache.get(key);
+    if (url === undefined) continue;
+    thumbnailCache.delete(key);
+    URL.revokeObjectURL(url);
+  }
+}
+
 /**
  * get_thumbnail returns raw bytes, but their JS shape depends on the IPC path:
  * an ArrayBuffer over the ipc:// custom protocol, and a plain number array over

@@ -55,6 +55,7 @@ fn build_menu(
         let item = NSMenuItem::new(mtm);
         item.setTitle(&NSString::from_str(&entry.label));
         item.setTag(index as isize);
+        item.setEnabled(entry.enabled);
         item.setImage(
             NSImage::imageWithSystemSymbolName_accessibilityDescription(
                 &NSString::from_str(&entry.symbol),
