@@ -101,9 +101,9 @@ fn cached_setting(app: &tauri::AppHandle, key: &str, default: &str) -> String {
 }
 
 /// Whether the windows show native material: not when the user turned it off, here or for
-/// the whole system. Call on the main thread.
+/// the whole system.
 pub fn vibrancy_enabled(app: &tauri::AppHandle) -> bool {
-    cached_setting(app, "vibrancy", "true") != "false" && !platform::reduces_transparency()
+    cached_setting(app, "vibrancy", "true") != "false" && !platform::reduces_transparency(app)
 }
 
 fn cached_setting_bool(app: &tauri::AppHandle, key: &str, default: bool) -> bool {
@@ -654,7 +654,7 @@ pub fn show_main_window(app: &tauri::AppHandle) {
             "clear_search_after_use": clear_search_after_use,
             "search_history_enabled": search_history_enabled,
             "vibrancy": vibrancy,
-            "reduce_transparency": platform::reduces_transparency(),
+            "reduce_transparency": platform::reduces_transparency(app),
             "menu_bar_height": menu_bar_height,
         }),
     );

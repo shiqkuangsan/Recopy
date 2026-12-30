@@ -75,14 +75,21 @@ pub struct MenuEntry {
 }
 
 /// Whether the system asks for solid windows (macOS "Reduce transparency"). WebKit has no
-/// `prefers-reduced-transparency`, so the pages hear it from here. Call on the main thread.
-pub fn reduces_transparency() -> bool {
+/// `prefers-reduced-transparency`, so the pages hear it from here.
+/// Safe to call from any thread: AppKit is asked on the main one, at once when already there.
+pub fn reduces_transparency(app: &tauri::AppHandle) -> bool {
     #[cfg(target_os = "macos")]
     {
-        objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceTransparency()
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let _ = app.run_on_main_thread(move || {
+            let workspace = objc2_app_kit::NSWorkspace::sharedWorkspace();
+            let _ = tx.send(workspace.accessibilityDisplayShouldReduceTransparency());
+        });
+        rx.recv().unwrap_or(false)
     }
     #[cfg(not(target_os = "macos"))]
     {
+        let _ = app;
         false // Windows are solid there already.
     }
 }

@@ -514,13 +514,10 @@ pub async fn get_settings(
     for (key, value) in settings {
         map.insert(key, serde_json::Value::String(value));
     }
-    let (send, receive) = tokio::sync::oneshot::channel();
-    app.run_on_main_thread(move || {
-        let _ = send.send(crate::platform::reduces_transparency());
-    })
-    .map_err(|e| e.to_string())?;
-    let reduce = receive.await.map_err(|e| e.to_string())?;
-    map.insert("reduce_transparency".into(), reduce.into());
+    map.insert(
+        "reduce_transparency".into(),
+        crate::platform::reduces_transparency(&app).into(),
+    );
     Ok(serde_json::Value::Object(map))
 }
 
