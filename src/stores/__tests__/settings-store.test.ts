@@ -137,6 +137,22 @@ describe("useSettingsStore", () => {
       expect(useSettingsStore.getState().settings.vibrancy).toBe("false");
     });
 
+    it("goes solid when the system reduces transparency, without changing the setting", async () => {
+      const attribute = () => document.documentElement.getAttribute("data-vibrancy");
+      mockedInvoke.mockResolvedValueOnce({ vibrancy: "true", reduce_transparency: true });
+      await useSettingsStore.getState().loadSettings();
+      expect(attribute()).toBe("off");
+      expect(useSettingsStore.getState().settings.vibrancy).toBe("true");
+      expect(useSettingsStore.getState().settings).not.toHaveProperty("reduce_transparency");
+
+      mockedInvoke.mockResolvedValueOnce(undefined);
+      await useSettingsStore.getState().updateSetting("vibrancy", "true");
+      expect(attribute()).toBe("off");
+
+      useSettingsStore.getState().syncSettingsFromEvent({ reduce_transparency: false });
+      expect(attribute()).toBe("on");
+    });
+
     it("defaults vibrancy on when the backend has no value", async () => {
       mockedInvoke.mockResolvedValueOnce({});
       await useSettingsStore.getState().loadSettings();

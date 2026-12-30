@@ -242,32 +242,40 @@ mod tests {
         for i in 0..40 {
             insert_inline_thumbnail(&pool, &format!("item-{i:02}"), 1024 * 1024).await;
         }
-        assert_eq!(
-            queries::compact_if_fragmented(&pool, 0).await.unwrap(),
-            None
-        );
+        assert_eq!(queries::compact_if_fragmented(&pool).await.unwrap(), None);
 
         sqlx::query("DELETE FROM clipboard_items WHERE id >= 'item-04'")
             .execute(&pool)
             .await
             .unwrap();
-        let released = queries::compact_if_fragmented(&pool, 0).await.unwrap();
+        let released = queries::compact_if_fragmented(&pool).await.unwrap();
         assert!(released.is_some_and(|bytes| bytes > 32 * 1024 * 1024));
 
         let free = "SELECT freelist_count FROM pragma_freelist_count";
         assert_eq!(count(&pool, free).await, 0);
         let bytes = "SELECT sum(length(thumbnail)) FROM clipboard_items";
         assert_eq!(count(&pool, bytes).await, 4 * 1024 * 1024);
-        assert_eq!(
-            queries::compact_if_fragmented(&pool, 0).await.unwrap(),
-            None
-        );
-        assert!(
-            queries::compact_if_fragmented(&pool, 200)
-                .await
-                .unwrap()
-                .is_some()
-        );
+        assert_eq!(queries::compact_if_fragmented(&pool).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn compaction_after_moving_thumbnails_survives_an_interruption() {
+        let pool = test_pool().await;
+        for i in 0..200 {
+            insert_inline_thumbnail(&pool, &format!("old-{i}"), 10).await;
+        }
+        queries::move_inline_thumbnails(&pool).await.unwrap();
+
+        // The app quits before compacting; the next start finds nothing left to move.
+        assert_eq!(queries::move_inline_thumbnails(&pool).await.unwrap(), 0);
+        let compact = || queries::compact_if_fragmented(&pool);
+        assert!(compact().await.unwrap().is_some());
+        assert_eq!(compact().await.unwrap(), None);
+
+        // A handful of leftovers is not worth a rebuild.
+        insert_inline_thumbnail(&pool, "late", 10).await;
+        queries::move_inline_thumbnails(&pool).await.unwrap();
+        assert_eq!(compact().await.unwrap(), None);
     }
 
     #[tokio::test]

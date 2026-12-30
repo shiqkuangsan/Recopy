@@ -500,9 +500,12 @@ pub async fn get_favorited_items(
 
 // ---- Settings commands ----
 
-/// Get all settings.
+/// Get all settings, and `reduce_transparency`, which is the system's.
 #[tauri::command]
-pub async fn get_settings(db: State<'_, DbPool>) -> Result<serde_json::Value, String> {
+pub async fn get_settings(
+    app: AppHandle,
+    db: State<'_, DbPool>,
+) -> Result<serde_json::Value, String> {
     let settings = queries::get_all_settings(&db.0)
         .await
         .map_err(|e| e.to_string())?;
@@ -511,6 +514,10 @@ pub async fn get_settings(db: State<'_, DbPool>) -> Result<serde_json::Value, St
     for (key, value) in settings {
         map.insert(key, serde_json::Value::String(value));
     }
+    map.insert(
+        "reduce_transparency".into(),
+        crate::platform::reduces_transparency(&app).into(),
+    );
     Ok(serde_json::Value::Object(map))
 }
 
@@ -1343,10 +1350,10 @@ pub fn update_window_effects_for_theme(app: &AppHandle, theme: &str) {
 /// returns early: this runs before every panel open.
 fn apply_window_effects(app: &AppHandle, theme: &str) {
     let is_system = !matches!(theme, "light" | "dark");
-    // "vibrancy" = "false": solid CSS backgrounds instead of native materials,
-    // whose colours depend on the desktop wallpaper.
+    // Off: solid CSS backgrounds instead of native materials, whose colours depend on
+    // the desktop wallpaper.
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
-    let vibrancy = crate::cached_setting(app, "vibrancy", "true") != "false";
+    let vibrancy = crate::vibrancy_enabled(app);
 
     let is_light = match theme {
         "light" => true,

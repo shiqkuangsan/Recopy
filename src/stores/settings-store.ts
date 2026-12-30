@@ -62,10 +62,13 @@ export interface ShowEventPayload {
   clear_search_after_use?: string;
   search_history_enabled?: string;
   vibrancy?: string;
+  reduce_transparency?: boolean;
 }
 
 interface SettingsState {
   settings: Settings;
+  /** The system's own setting (macOS): solid windows whatever `vibrancy` says. */
+  reduceTransparency: boolean;
   menuBarHeight: number;
   loaded: boolean;
 
@@ -87,8 +90,9 @@ function applyTheme(theme: Theme) {
 }
 
 /** CSS swaps transparent macOS windows to solid surfaces when this is "off". */
-function applyVibrancy(vibrancy: string) {
-  document.documentElement.setAttribute("data-vibrancy", vibrancy === "false" ? "off" : "on");
+function applyVibrancy({ settings, reduceTransparency }: SettingsState) {
+  const off = settings.vibrancy === "false" || reduceTransparency;
+  document.documentElement.setAttribute("data-vibrancy", off ? "off" : "on");
 }
 
 function applyLanguage(language: string) {
@@ -99,14 +103,17 @@ function applyLanguage(language: string) {
   if (i18n.language !== target) i18n.changeLanguage(target);
 }
 
-export const useSettingsStore = create<SettingsState>((set) => ({
+export const useSettingsStore = create<SettingsState>((set, get) => ({
   settings: { ...DEFAULT_SETTINGS },
+  reduceTransparency: false,
   menuBarHeight: 0,
   loaded: false,
 
   loadSettings: async () => {
     try {
-      const raw = await invoke<Record<string, string>>("get_settings");
+      const { reduce_transparency, ...raw } = await invoke<
+        Record<string, string> & { reduce_transparency?: boolean }
+      >("get_settings");
       const settings: Settings = {
         shortcut: raw.shortcut ?? DEFAULT_SETTINGS.shortcut,
         auto_start: raw.auto_start ?? DEFAULT_SETTINGS.auto_start,
@@ -129,15 +136,15 @@ export const useSettingsStore = create<SettingsState>((set) => ({
           raw.search_history_enabled ?? DEFAULT_SETTINGS.search_history_enabled,
         vibrancy: raw.vibrancy ?? DEFAULT_SETTINGS.vibrancy,
       };
-      set({ settings, loaded: true });
+      set({ settings, reduceTransparency: reduce_transparency === true, loaded: true });
       applyTheme(settings.theme);
-      applyVibrancy(settings.vibrancy);
+      applyVibrancy(get());
       applyLanguage(settings.language);
     } catch (e) {
       console.error("Failed to load settings:", e);
       set({ loaded: true });
       applyTheme(DEFAULT_SETTINGS.theme);
-      applyVibrancy(DEFAULT_SETTINGS.vibrancy);
+      applyVibrancy(get());
       applyLanguage(DEFAULT_SETTINGS.language);
     }
   },
@@ -178,7 +185,7 @@ export const useSettingsStore = create<SettingsState>((set) => ({
         applyLanguage(value);
       }
       if (key === "vibrancy") {
-        applyVibrancy(value);
+        applyVibrancy(get());
       }
       if (key === "show_tray_icon") {
         try {
@@ -193,7 +200,7 @@ export const useSettingsStore = create<SettingsState>((set) => ({
   },
 
   syncSettingsFromEvent: (payload: ShowEventPayload) => {
-    const { menu_bar_height, ...rest } = payload;
+    const { menu_bar_height, reduce_transparency, ...rest } = payload;
     const received = Object.fromEntries(
       Object.entries(rest).filter(([, value]) => value !== undefined && value !== ""),
     ) as Partial<Settings>;
@@ -201,10 +208,11 @@ export const useSettingsStore = create<SettingsState>((set) => ({
     set((state) => ({
       settings: { ...state.settings, ...received },
       menuBarHeight: menu_bar_height ?? state.menuBarHeight,
+      reduceTransparency: reduce_transparency ?? state.reduceTransparency,
     }));
     if (received.theme) applyTheme(received.theme);
     if (received.language) applyLanguage(received.language);
-    if (received.vibrancy !== undefined) applyVibrancy(received.vibrancy);
+    applyVibrancy(get());
   },
 
   clearHistory: async () => {

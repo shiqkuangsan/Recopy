@@ -272,14 +272,18 @@ fn snapshot(
 /// Let the system copy the file: that keeps the executable bit and the mark of a download
 /// from the internet, which a copy of the bytes alone would lose. Returns its SHA-256.
 fn copy_bounded(from: &Path, to: &Path, budget: &mut u64) -> std::io::Result<Vec<u8>> {
+    // The file may have grown since it was measured; do not write all of it to find out.
+    let grown = || std::io::Error::other("file grew beyond the size limit");
+    if std::fs::metadata(from)?.len() > *budget {
+        return Err(grown());
+    }
     std::fs::copy(from, to)?;
     #[cfg(target_os = "macos")]
     unlock(to)?;
     let mut copy = std::fs::File::open(to)?;
-    // The file may have grown since it was measured.
     *budget = budget
         .checked_sub(copy.metadata()?.len())
-        .ok_or_else(|| std::io::Error::other("file grew beyond the size limit"))?;
+        .ok_or_else(grown)?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 64 * 1024];
     loop {
@@ -677,6 +681,19 @@ mod tests {
             assert_eq!((files.size, files.snapshot_dir), (Some(100), None));
         }
         assert!(!dirs.root.join("data/files").exists());
+    }
+
+    #[test]
+    fn a_file_that_outgrew_the_limit_is_not_written_out() {
+        let dirs = Dirs::new();
+        let from = dirs.file("Library/Caches/ime/big.bin", &[1; 100]);
+        let to = dirs.root.join("data/copy.bin");
+        let mut budget = 99;
+        assert!(copy_bounded(Path::new(&from), &to, &mut budget).is_err());
+        assert!(!to.exists());
+        budget = 100;
+        copy_bounded(Path::new(&from), &to, &mut budget).unwrap();
+        assert_eq!((budget, to.exists()), (0, true));
     }
 
     #[test]

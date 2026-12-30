@@ -74,6 +74,33 @@ pub struct MenuEntry {
     pub enabled: bool,
 }
 
+/// Whether the system asks for solid windows (macOS "Reduce transparency"). WebKit has no
+/// `prefers-reduced-transparency`, so the pages hear it from here.
+/// Safe to call from any thread: AppKit is asked on the main one.
+pub fn reduces_transparency(app: &tauri::AppHandle) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let read = || {
+            objc2_app_kit::NSWorkspace::sharedWorkspace()
+                .accessibilityDisplayShouldReduceTransparency()
+        };
+        // Waiting on the main thread for itself would hang.
+        if objc2::MainThreadMarker::new().is_some() {
+            return read();
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let _ = app.run_on_main_thread(move || {
+            let _ = tx.send(read());
+        });
+        rx.recv().unwrap_or(false)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        false // Windows are solid there already.
+    }
+}
+
 /// Run `f` inside an Objective-C autorelease pool on macOS (no-op elsewhere).
 /// Needed for AppKit calls made off the main thread, whose run loop would
 /// otherwise be the only thing draining autoreleased objects.

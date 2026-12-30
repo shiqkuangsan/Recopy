@@ -319,11 +319,14 @@ fn archive_entry(name: String, is_dir: bool, size: u64) -> Entry {
 }
 
 fn list_zip(reader: impl Read + Seek) -> Option<Entries> {
-    let mut archive = zip::ZipArchive::new(reader).ok()?;
+    // Unlike ZipArchive, reads entry by entry: an index can hold millions, and room for as
+    // many as it claims would be reserved up front.
+    let mut archive = zip::unstable::read::ZipIterable::try_new(reader, Default::default()).ok()?;
+    let total = archive.len();
     let mut items = Vec::new();
     let mut raw_names = Vec::new();
-    for index in 0..archive.len().min(MAX_ENTRIES) {
-        let entry = archive.by_index_raw(index).ok()?;
+    for entry in archive.files().ok()?.take(MAX_ENTRIES) {
+        let entry = entry.ok()?;
         raw_names.push(entry.name_raw().to_vec());
         items.push(archive_entry(String::new(), entry.is_dir(), entry.size()));
     }
@@ -335,7 +338,6 @@ fn list_zip(reader: impl Read + Seek) -> Option<Entries> {
         let name = encoding.decode(name).0.into_owned();
         *item = archive_entry(name, is_dir, item.size.unwrap_or(0));
     }
-    let total = archive.len();
     sort_entries(&mut items);
     Some(Entries {
         items,
@@ -605,6 +607,24 @@ mod tests {
         assert_eq!(preview.entries.unwrap().items[0].name, name);
         let preview = dir.preview("b.zip", &stored_zip(b"first\npart.txt"));
         assert_eq!(preview.entries.unwrap().items[0].name, "first\npart.txt");
+    }
+
+    #[test]
+    fn only_the_listed_part_of_a_zip_index_is_read() {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for i in 0..5000 {
+            zip.start_file(format!("{i:04}.txt"), stored).unwrap();
+        }
+        let inner = zip.finish().unwrap();
+        // The index alone takes 270 KB.
+        let entries = list_zip(Budget {
+            inner,
+            left: 150_000,
+        })
+        .unwrap();
+        assert_eq!((entries.items.len(), entries.total), (300, Some(5000)));
     }
 
     #[test]
