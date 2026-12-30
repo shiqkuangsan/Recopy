@@ -30,6 +30,17 @@ pub async fn get_clipboard_items(
         .map_err(|e| e.to_string())
 }
 
+/// Get one list entry; `None` once the item is gone.
+#[tauri::command]
+pub async fn get_clipboard_item(
+    db: State<'_, DbPool>,
+    id: String,
+) -> Result<Option<ClipboardItem>, String> {
+    queries::get_list_item(&db.0, &id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// Search clipboard items.
 #[tauri::command]
 pub async fn search_clipboard_items(
@@ -548,9 +559,14 @@ pub async fn register_shortcut(app: AppHandle, db: State<'_, DbPool>) -> Result<
         .map_err(|e| e.to_string())
 }
 
+/// Tell the panel that many items changed: without an id it reloads its list.
+fn emit_bulk_change(app: &AppHandle) {
+    let _ = app.emit("clipboard-changed", serde_json::json!({}));
+}
+
 /// Clear all clipboard history (preserve favorites), removing image files from disk.
 #[tauri::command]
-pub async fn clear_history(db: State<'_, DbPool>) -> Result<i64, String> {
+pub async fn clear_history(app: AppHandle, db: State<'_, DbPool>) -> Result<i64, String> {
     // Collect image paths before deleting rows
     let image_paths = queries::get_non_favorited_image_paths(&db.0)
         .await
@@ -559,6 +575,7 @@ pub async fn clear_history(db: State<'_, DbPool>) -> Result<i64, String> {
     let count = queries::clear_history(&db.0)
         .await
         .map_err(|e| e.to_string())?;
+    emit_bulk_change(&app);
 
     // Async file removal — best-effort
     if !image_paths.is_empty() {
@@ -576,7 +593,7 @@ pub async fn clear_history(db: State<'_, DbPool>) -> Result<i64, String> {
 
 /// Run retention cleanup based on current settings, removing image files from disk.
 #[tauri::command]
-pub async fn run_retention_cleanup(db: State<'_, DbPool>) -> Result<i64, String> {
+pub async fn run_retention_cleanup(app: AppHandle, db: State<'_, DbPool>) -> Result<i64, String> {
     let policy = queries::get_setting(&db.0, "retention_policy")
         .await
         .map_err(|e| e.to_string())?
@@ -602,6 +619,7 @@ pub async fn run_retention_cleanup(db: State<'_, DbPool>) -> Result<i64, String>
     let deleted = queries::cleanup_by_retention(&db.0, &policy, days, count)
         .await
         .map_err(|e| e.to_string())?;
+    emit_bulk_change(&app);
 
     // Async file removal — best-effort
     if !image_paths.is_empty() {
@@ -1148,21 +1166,13 @@ pub async fn process_clipboard_change(
 ) -> Result<Option<String>, String> {
     let db = app.state::<DbPool>();
 
-    // Size check with dynamic limit from settings
+    // The capture side already dropped clips over this limit.
     let max_size_mb = queries::get_setting(&db.0, "max_item_size_mb")
         .await
         .unwrap_or(None)
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(clip_util::DEFAULT_MAX_ITEM_SIZE_MB);
     let payload_bytes = clip_util::payload_size(&content, rich_content.as_deref());
-    if clip_util::exceeds_size_limit(payload_bytes, max_size_mb) {
-        log::info!(
-            "Clipboard content exceeds size limit ({}B > {}MB), skipping",
-            payload_bytes,
-            max_size_mb
-        );
-        return Ok(None);
-    }
 
     // Compute hash for dedup
     let hash =
@@ -1283,14 +1293,15 @@ pub async fn process_clipboard_change(
 
 /// Whether the OS appearance is light, for the "system" theme. macOS reads the
 /// global AppleInterfaceStyle; `None` where Recopy has no cheap way to ask.
+/// Runs on the main thread each time the panel opens, so it must stay in-process.
 pub fn system_prefers_light() -> Option<bool> {
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("defaults")
-            .args(["read", "-g", "AppleInterfaceStyle"])
-            .output()
-            .ok()
-            .map(|o| !String::from_utf8_lossy(&o.stdout).contains("Dark"))
+        use objc2_foundation::{NSUserDefaults, ns_string};
+
+        let style =
+            NSUserDefaults::standardUserDefaults().stringForKey(ns_string!("AppleInterfaceStyle"));
+        Some(!style.is_some_and(|style| style.to_string().contains("Dark")))
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -1312,8 +1323,24 @@ pub fn settings_window_background(is_light: Option<bool>) -> Option<tauri::windo
     })
 }
 
-/// Update main window visual effects to match the given theme.
+/// (locked window theme, resolved light appearance, vibrancy) last applied to the windows.
+type AppliedAppearance = (Option<tauri::Theme>, bool, bool);
+static APPLIED_APPEARANCE: std::sync::Mutex<Option<AppliedAppearance>> =
+    std::sync::Mutex::new(None);
+
+/// Update window visual effects to match the given theme. Always runs on the main thread
+/// (at once when already there), so overlapping updates cannot leave APPLIED_APPEARANCE
+/// describing a different appearance than the windows show.
 pub fn update_window_effects_for_theme(app: &AppHandle, theme: &str) {
+    let (handle, theme) = (app.clone(), theme.to_string());
+    if let Err(e) = app.run_on_main_thread(move || apply_window_effects(&handle, &theme)) {
+        log::warn!("Failed to schedule window effects: {}", e);
+    }
+}
+
+/// Applying replaces the native glass view of three windows, so an unchanged appearance
+/// returns early: this runs before every panel open.
+fn apply_window_effects(app: &AppHandle, theme: &str) {
     let is_system = !matches!(theme, "light" | "dark");
     // "vibrancy" = "false": solid CSS backgrounds instead of native materials,
     // whose colours depend on the desktop wallpaper.
@@ -1336,6 +1363,17 @@ pub fn update_window_effects_for_theme(app: &AppHandle, theme: &str) {
     } else {
         Some(tauri::Theme::Dark)
     };
+
+    let appearance = (window_theme, is_light, vibrancy);
+    {
+        let mut applied = APPLIED_APPEARANCE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *applied == Some(appearance) {
+            return;
+        }
+        *applied = Some(appearance);
+    }
 
     if let Some(main_window) = app.get_webview_window("main") {
         // Windows native window effects leave inconsistent transparent edge

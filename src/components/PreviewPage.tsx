@@ -1,5 +1,5 @@
 import { NoteTitle } from "./NoteTitle";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { emit, emitTo, listen } from "@tauri-apps/api/event";
@@ -18,6 +18,7 @@ import {
 import type { ItemDetail, PreviewResponse, FilePreviewData } from "../lib/types";
 import { createPreviewPoller } from "../lib/preview-poller";
 import { sanitizeRichTextHtml } from "../lib/rich-text";
+import { useThumbnail } from "../hooks/useThumbnail";
 
 export function PreviewPage() {
   const [detail, setDetail] = useState<ItemDetail | null>(null);
@@ -165,7 +166,7 @@ function ItemPreviewBody({ detail }: { detail: ItemDetail }) {
     case "image":
       return (
         <WithTitleBar title={getTitle(detail)} size={detail.content_size}>
-          <ImagePreview imagePath={detail.image_path} />
+          <ImagePreview key={detail.id} itemId={detail.id} imagePath={detail.image_path} />
         </WithTitleBar>
       );
     case "file":
@@ -320,12 +321,11 @@ function PlainTextPreview({ text }: { text: string }) {
 }
 
 function RichTextPreview({ html, fallback }: { html?: string; fallback: string }) {
+  const theme = document.documentElement.dataset.theme === "light" ? "light" : "dark";
+  const cleaned = useMemo(() => (html ? sanitizeRichTextHtml(html, theme) : ""), [html, theme]);
   if (!html) {
     return <PlainTextPreview text={fallback} />;
   }
-
-  const theme = document.documentElement.dataset.theme === "light" ? "light" : "dark";
-  const cleaned = sanitizeRichTextHtml(html, theme);
 
   return (
     <div
@@ -335,8 +335,11 @@ function RichTextPreview({ html, fallback }: { html?: string; fallback: string }
   );
 }
 
-function ImagePreview({ imagePath }: { imagePath?: string }) {
+function ImagePreview({ itemId, imagePath }: { itemId: string; imagePath?: string }) {
   const assetUrl = imagePath ? convertFileSrc(imagePath) : null;
+  const [loaded, setLoaded] = useState(false);
+  // A large original takes 100ms+ to read and decode; its thumbnail is there at once.
+  const placeholder = useThumbnail(assetUrl ? itemId : null);
 
   if (!assetUrl) {
     return (
@@ -347,7 +350,24 @@ function ImagePreview({ imagePath }: { imagePath?: string }) {
     );
   }
 
-  return <img src={assetUrl} alt="Preview" className="w-full h-full object-contain rounded-md" />;
+  return (
+    <div className="relative w-full h-full">
+      {placeholder && !loaded && (
+        <img
+          src={placeholder}
+          alt=""
+          aria-hidden
+          className="absolute inset-0 w-full h-full object-contain rounded-md"
+        />
+      )}
+      <img
+        src={assetUrl}
+        alt="Preview"
+        onLoad={() => setLoaded(true)}
+        className="relative w-full h-full object-contain rounded-md"
+      />
+    </div>
+  );
 }
 
 const TEXT_EXTENSIONS = new Set([
@@ -414,7 +434,7 @@ function FileContent({
   const ext = getFileExtension(filePath, fileName);
 
   if (IMAGE_EXTENSIONS.has(ext) && filePath) {
-    return <ImagePreview imagePath={filePath} />;
+    return <ImagePreview key={itemId} itemId={itemId} imagePath={filePath} />;
   }
 
   if (TEXT_EXTENSIONS.has(ext) && filePath) {

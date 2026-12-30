@@ -33,6 +33,9 @@ interface ClipboardState {
   toggleFavorite: (id: string) => Promise<void>;
   updateNoteTitle: (id: string, title: string) => Promise<void>;
   refreshOnChange: () => Promise<void>;
+  /** Merge one changed item into the loaded list. False: the caller must reload. */
+  /** Merge one changed item; `fallback` reloads when that is not possible. */
+  applyChange: (id: string, fallback?: () => Promise<void> | void) => Promise<boolean>;
   markDirty: () => void;
   fetchFavorites: () => Promise<void>;
   fetchMore: () => Promise<void>;
@@ -51,6 +54,10 @@ export const useClipboardStore = create<ClipboardState>((set, get) => {
   let refreshVersion = 0;
   let loadedScopeKey: string | null = null;
   let inFlightFirstPage: { key: string; promise: Promise<void>; owner: symbol } | null = null;
+  // Serialized so that two events for one item cannot land out of order.
+  let mergeQueue: Promise<unknown> = Promise.resolve();
+  /** Merges on their way, each including its fallback reload. */
+  const pendingChanges = new Set<Promise<boolean>>();
   const nextRequestToken = () => {
     latestRequestToken += 1;
     return latestRequestToken;
@@ -270,6 +277,65 @@ export const useClipboardStore = create<ClipboardState>((set, get) => {
     });
   };
 
+  /** Only plain history has an order the client can reproduce for a single row. */
+  const canMergeChange = () => {
+    const { dirty, viewMode, searchQuery } = get();
+    return (
+      !dirty &&
+      viewMode === "history" &&
+      !searchQuery.trim() &&
+      !inFlightFirstPage &&
+      loadedScopeKey === currentScopeKey()
+    );
+  };
+  /**
+   * Place the row where `ORDER BY updated_at DESC, id DESC` would; null removes it.
+   * Returns false when only a reload can tell where it belongs.
+   */
+  const mergeItem = (id: string, item: ClipboardItem | null) => {
+    const loaded = get().items.find((existing) => existing.id === id);
+    // The system clock went back: the row may now sort among rows that are not loaded.
+    if (item && loaded && get().hasMore && item.updated_at < loaded.updated_at) return false;
+    // A page on its way may have been read before this row existed, and would then hide it.
+    const last = get().items[get().items.length - 1];
+    if (item && !loaded && last && get().hasMore && get().isFetchingMore) {
+      const afterLast =
+        item.updated_at < last.updated_at ||
+        (item.updated_at === last.updated_at && item.id < last.id);
+      if (afterLast) return false;
+    }
+    const selectionSnapshot = takeSelectionSnapshot();
+    set((state) => {
+      const rest = state.items.filter((existing) => existing.id !== id);
+      let items = rest;
+      let hasMore = state.hasMore;
+      if (item && (state.filterType === "all" || state.filterType === item.content_type)) {
+        const index = rest.findIndex(
+          (other) =>
+            other.updated_at < item.updated_at ||
+            (other.updated_at === item.updated_at && other.id < item.id),
+        );
+        if (index !== -1) {
+          items = [...rest.slice(0, index), item, ...rest.slice(index)];
+        } else if (!hasMore || loaded) {
+          // Nothing left to load, or it already was the last loaded row.
+          items = [...rest, item];
+        }
+        // else: it belongs to a page that is not loaded yet.
+      }
+      // A long session must not grow the list with every copy.
+      // A page on its way continues from the current last row, so that one has to stay.
+      const limit = Math.max(DEFAULT_PAGE_SIZE, state.items.length);
+      if (items.length > limit && !state.isFetchingMore) {
+        items = items.slice(0, limit);
+        hasMore = true;
+      }
+      return { items, hasMore, selectedIndex: resolveSelectedIndex(items, selectionSnapshot) };
+    });
+    return true;
+  };
+  const syncItem = (id: string) => get().applyChange(id, get().refreshOnChange);
+
   return {
     items: [],
     loading: false,
@@ -337,6 +403,8 @@ export const useClipboardStore = create<ClipboardState>((set, get) => {
       try {
         await invoke("delete_clipboard_item", { id });
         // Bump token so any in-flight fetch won't resurrect the deleted item.
+        // Dropping one leaves the list stale; otherwise it is exact without a reload.
+        const droppedRequest = inFlightFirstPage !== null;
         nextRequestToken();
         inFlightFirstPage = null;
         changeVersion += 1;
@@ -347,7 +415,12 @@ export const useClipboardStore = create<ClipboardState>((set, get) => {
             selectedIndex: clampSelectedIndex(state.selectedIndex, items),
             loading: false,
             isFetchingMore: false,
-            dirty: true,
+            // Search and pins cannot page, so a full list needs a reload to fill the gap.
+            dirty:
+              state.dirty ||
+              droppedRequest ||
+              ((state.viewMode === "pins" || state.searchQuery.trim() !== "") &&
+                state.items.length >= DEFAULT_PAGE_SIZE),
           };
         });
       } catch (e) {
@@ -362,7 +435,7 @@ export const useClipboardStore = create<ClipboardState>((set, get) => {
         if (favorited) useNoteEditorStore.getState().offer({ id, note_title: item?.note_title });
         else if (useNoteEditorStore.getState().prompt?.id === id)
           useNoteEditorStore.getState().dismissPrompt();
-        await get().refreshOnChange();
+        await syncItem(id);
       } catch (e) {
         console.error("Failed to toggle favorite:", e);
       }
@@ -371,14 +444,17 @@ export const useClipboardStore = create<ClipboardState>((set, get) => {
     updateNoteTitle: async (id, title) => {
       const noteTitle = await invoke<string>("set_note_title", { id, title });
       // Invalidate reads started before the mutation so old metadata cannot reappear.
+      const droppedRequest = inFlightFirstPage !== null;
       nextRequestToken();
       inFlightFirstPage = null;
       set((state) => ({
+        isFetchingMore: false,
+        dirty: state.dirty || droppedRequest,
         items: state.items.map((item) =>
           item.id === id ? { ...item, note_title: noteTitle } : item,
         ),
       }));
-      await get().refreshOnChange();
+      await syncItem(id);
     },
 
     refreshOnChange: async () => {
@@ -392,6 +468,34 @@ export const useClipboardStore = create<ClipboardState>((set, get) => {
         await loadFavoritesPage(true, false, false, true);
       } else {
         await loadHistoryPage(true, false, false, true);
+      }
+    },
+
+    applyChange: async (id, fallback) => {
+      const merge = async () => {
+        if (!canMergeChange()) return false;
+        const requestToken = latestRequestToken;
+        try {
+          const item = await invoke<ClipboardItem | null>("get_clipboard_item", { id });
+          // A reload or a scope switch started meanwhile and may predate this change.
+          if (!isLatestRequest(requestToken) || !canMergeChange()) return false;
+          return mergeItem(id, item);
+        } catch (e) {
+          console.error("Failed to load changed item:", e);
+          return false;
+        }
+      };
+      const merged = mergeQueue.then(merge);
+      mergeQueue = merged;
+      const change = merged.then(async (ok) => {
+        if (!ok) await fallback?.();
+        return ok;
+      });
+      pendingChanges.add(change);
+      try {
+        return await change;
+      } finally {
+        pendingChanges.delete(change);
       }
     },
 
@@ -437,9 +541,12 @@ export const useClipboardStore = create<ClipboardState>((set, get) => {
 
     onPanelShow: async (selectionMode = "preserve") => {
       // Preserve current list scope. Selection can either keep the previous item or reset to latest.
-      const { searchQuery, viewMode } = get();
       const preserveSelection = selectionMode !== "latest";
       const selectFirst = selectionMode === "latest";
+      // "Latest" must see a clip whose merge, or reload instead of it, is still on its way.
+      if (pendingChanges.size > 0) await Promise.allSettled(pendingChanges);
+      // Read after the wait: the user may have searched or switched views meanwhile.
+      const { searchQuery, viewMode } = get();
       const needsRefresh =
         get().dirty || get().items.length === 0 || loadedScopeKey !== currentScopeKey();
 

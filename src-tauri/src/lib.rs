@@ -148,6 +148,7 @@ pub fn run() {
     builder
         .invoke_handler(tauri::generate_handler![
             clip_cmd::get_clipboard_items,
+            clip_cmd::get_clipboard_item,
             clip_cmd::search_clipboard_items,
             clip_cmd::get_thumbnail,
             clip_cmd::get_item_detail,
@@ -265,6 +266,10 @@ pub fn run() {
                 log::warn!("Failed to init preview panel: {}", e);
             }
 
+            // Apply theme materials now rather than during the first panel open.
+            let theme = cached_setting(app.handle(), "theme", "system");
+            clip_cmd::update_window_effects_for_theme(app.handle(), &theme);
+
             // Setup system tray
             setup_tray(app)?;
 
@@ -326,6 +331,7 @@ pub fn run() {
                     match db::queries::cleanup_by_retention(&pool.0, &policy, days, count).await {
                         Ok(deleted) if deleted > 0 => {
                             log::info!("Startup retention cleanup: removed {} items", deleted);
+                            let _ = app_handle_ret.emit("clipboard-changed", serde_json::json!({}));
                             for path in image_paths {
                                 let _ = tokio::fs::remove_file(&path).await;
                             }
@@ -335,7 +341,10 @@ pub fn run() {
                     }
                 }
                 .await;
-                start_clipboard_monitor(app_handle_ret);
+                start_clipboard_monitor(app_handle_ret.clone());
+
+                // After the monitor: a large history must not delay capturing.
+                maintain_storage(&app_handle_ret).await;
             });
 
             Ok(())
@@ -614,6 +623,14 @@ pub fn show_main_window(app: &tauri::AppHandle) {
     commands::clipboard::update_window_effects_for_theme(app, &theme);
 
     platform::platform_show_window(app, &panel_position);
+    if let Some(pool) = app.try_state::<db::DbPool>() {
+        let pool = pool.0.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(e) = db::queries::prewarm_search(&pool).await {
+                log::warn!("Search prewarm failed: {}", e);
+            }
+        });
+    }
     let menu_bar_height = platform::platform_menu_bar_height();
     let _ = app.emit(
         "recopy-show",
@@ -1065,17 +1082,54 @@ fn setup_blur_hide(app: &tauri::AppHandle) {
     }
 }
 
+/// Background upkeep of the database file; failures only cost speed, never data.
+async fn maintain_storage(app: &tauri::AppHandle) {
+    let Some(pool) = app.try_state::<db::DbPool>() else {
+        return;
+    };
+    let moved = match db::queries::move_inline_thumbnails(&pool.0).await {
+        Ok(moved) => moved,
+        Err(e) => {
+            log::warn!("Moving inline thumbnails failed: {}", e);
+            0
+        }
+    };
+    if moved > 0 {
+        log::info!("Moved {} thumbnails out of the item table", moved);
+    }
+    match db::queries::compact_if_fragmented(&pool.0, moved).await {
+        Ok(Some(bytes)) => log::info!("Compacted the database, released {}B", bytes),
+        Ok(None) => {}
+        Err(e) => log::warn!("Compacting the database failed: {}", e),
+    }
+}
+
 fn start_clipboard_monitor(app: tauri::AppHandle) {
     let app_clone = app.clone();
 
     // Bounded channel: listener only enqueues, worker processes sequentially
     let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(32);
 
-    // Single worker — processes clipboard events one at a time
-    let app_worker = app_clone.clone();
+    // An event carries no content, so the clipboard has to be read before the next copy
+    // replaces it. Reading and storing are separate workers: a slow database write (such
+    // as startup compaction) then delays storing, but loses nothing in between.
+    let (captured_tx, mut captured_rx) = capture_queue(CAPTURE_QUEUE_BYTES);
+
+    let app_reader = app_clone.clone();
     tauri::async_runtime::spawn(async move {
         while rx.recv().await.is_some() {
-            handle_clipboard_event(&app_worker).await;
+            if let Some(captured) = capture_clipboard(&app_reader).await {
+                let bytes = captured_bytes(&captured);
+                captured_tx.push(captured, bytes).await;
+            }
+        }
+    });
+
+    // Single writer — stores clips one at a time, in the order they were copied
+    let app_writer = app_clone.clone();
+    tauri::async_runtime::spawn(async move {
+        while let Some((captured, _memory)) = captured_rx.recv().await {
+            store_captured(&app_writer, captured).await;
         }
     });
 
@@ -1098,23 +1152,80 @@ fn start_clipboard_monitor(app: tauri::AppHandle) {
     });
 }
 
-async fn handle_clipboard_event(app: &tauri::AppHandle) {
+/// Memory for clips read but not stored yet; only when it is used up does reading wait.
+/// Counting clips instead would make a burst of short texts wait, and lose some of them.
+const CAPTURE_QUEUE_BYTES: usize = 256 * 1024 * 1024;
+
+struct CaptureQueue<T> {
+    tx: tokio::sync::mpsc::UnboundedSender<(T, tokio::sync::OwnedSemaphorePermit)>,
+    memory: std::sync::Arc<tokio::sync::Semaphore>,
+    max_bytes: usize,
+}
+
+/// The receiver frees a clip's memory by dropping the permit that comes with it.
+fn capture_queue<T>(
+    max_bytes: usize,
+) -> (
+    CaptureQueue<T>,
+    tokio::sync::mpsc::UnboundedReceiver<(T, tokio::sync::OwnedSemaphorePermit)>,
+) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let memory = std::sync::Arc::new(tokio::sync::Semaphore::new(max_bytes));
+    let queue = CaptureQueue {
+        tx,
+        memory,
+        max_bytes,
+    };
+    (queue, rx)
+}
+
+impl<T> CaptureQueue<T> {
+    async fn push(&self, clip: T, bytes: usize) {
+        // A clip larger than the whole budget waits until it is alone.
+        let permits = bytes.clamp(1, self.max_bytes) as u32;
+        if let Ok(permit) = self.memory.clone().acquire_many_owned(permits).await {
+            let _ = self.tx.send((clip, permit));
+        }
+    }
+}
+
+async fn capture_clipboard(app: &tauri::AppHandle) -> Option<CapturedClipboard> {
     // Skip self-initiated clipboard writes to avoid redundant processing
     if PENDING_INTERNAL_CLIPBOARD_WRITES.consume(Instant::now()) {
         log::info!("Skipping self-initiated clipboard change");
-        return;
+        return None;
     }
 
     // Determine content type and read clipboard
-    let (content_type, content, plain_text, rich_content, file_path, file_name) =
-        match extract_clipboard_content(app).await {
-            Some(data) => data,
-            None => return,
-        };
+    let captured = extract_clipboard_content(app).await?;
+    log::info!("Clipboard changed: type={}", captured.0.as_str());
+    Some(captured)
+}
 
-    log::info!("Clipboard changed: type={}", content_type.as_str());
+/// Everything a captured clip keeps in memory. Text is held twice: as content and as a string.
+fn captured_bytes((_, content, plain_text, rich_content, ..): &CapturedClipboard) -> usize {
+    clipboard::payload_size(content, rich_content.as_deref())
+        .saturating_add(plain_text.as_ref().map_or(0, String::len))
+}
 
-    // Process and store
+fn within_size_limit(
+    (_, content, _, rich_content, ..): &CapturedClipboard,
+    max_size_mb: usize,
+) -> bool {
+    let bytes = clipboard::payload_size(content, rich_content.as_deref());
+    let fits = !clipboard::exceeds_size_limit(bytes, max_size_mb);
+    if !fits {
+        log::info!(
+            "Clipboard content exceeds size limit ({}B > {}MB), skipping",
+            bytes,
+            max_size_mb
+        );
+    }
+    fits
+}
+
+async fn store_captured(app: &tauri::AppHandle, captured: CapturedClipboard) {
+    let (content_type, content, plain_text, rich_content, file_path, file_name) = captured;
     let result = clip_cmd::process_clipboard_change(
         app,
         content_type,
@@ -1165,7 +1276,8 @@ async fn extract_clipboard_content(app: &tauri::AppHandle) -> Option<CapturedCli
     })
     .await
     {
-        Ok(content) => content,
+        // Checked before queueing, so an oversized clip never waits there in memory.
+        Ok(content) => content.filter(|captured| within_size_limit(captured, max_size_mb)),
         Err(error) => {
             log::warn!("Clipboard read task failed: {}", error);
             None
@@ -1297,6 +1409,60 @@ fn read_clipboard_content(app: &tauri::AppHandle, max_size_mb: usize) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_blocked_writer_does_not_stop_a_burst_of_copies_from_being_read() {
+        let (queue, mut captured) = capture_queue(CAPTURE_QUEUE_BYTES);
+        // Nothing is received meanwhile, as when compaction holds the write lock.
+        let burst = async {
+            for clip in 0..1000 {
+                queue.push(clip, 1024).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), burst)
+            .await
+            .expect("reading must not wait for the writer");
+        for clip in 0..1000 {
+            assert_eq!(captured.recv().await.unwrap().0, clip);
+        }
+    }
+
+    #[test]
+    fn a_clip_over_the_item_limit_is_dropped_before_queueing() {
+        let clip = |text: usize, rich: usize| {
+            let rich = Some(vec![0; rich]);
+            (ContentType::RichText, vec![0; text], None, rich, None, None)
+        };
+        const MB: usize = 1024 * 1024;
+        assert!(within_size_limit(&clip(MB / 2, MB / 2), 1));
+        assert!(!within_size_limit(&clip(MB / 2, MB / 2 + 1), 1));
+    }
+
+    #[test]
+    fn a_captured_clip_counts_every_copy_of_its_text() {
+        let clip = (
+            ContentType::RichText,
+            vec![0; 10],
+            Some("x".repeat(10)),
+            Some(vec![0; 5]),
+            None,
+            None,
+        );
+        assert_eq!(captured_bytes(&clip), 25);
+    }
+
+    #[tokio::test]
+    async fn the_capture_queue_stays_within_its_memory_budget() {
+        let (queue, mut captured) = capture_queue(100);
+        queue.push("small", 60).await;
+        let mut oversized = std::pin::pin!(queue.push("oversized", 500));
+        let wait = Duration::from_millis(20);
+        assert!(tokio::time::timeout(wait, &mut oversized).await.is_err());
+
+        drop(captured.recv().await);
+        oversized.await;
+        assert_eq!(captured.recv().await.unwrap().0, "oversized");
+    }
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| value.to_string()).collect()

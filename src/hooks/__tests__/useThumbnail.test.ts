@@ -158,7 +158,12 @@ describe("useThumbnail", () => {
 
     mockedInvoke.mockResolvedValue(null);
 
-    const { result } = renderHook(() => useThumbnail("exhaust-id"));
+    const { result, rerender } = renderHook(
+      ({ revision }) => useThumbnail("exhaust-id", revision),
+      {
+        initialProps: { revision: {} },
+      },
+    );
 
     // Initial call (attempt 0) + 3 retries
     for (let i = 0; i < 3; i++) {
@@ -175,6 +180,14 @@ describe("useThumbnail", () => {
     // 1 initial + 3 retries = 4 total
     expect(mockedInvoke).toHaveBeenCalledTimes(4);
     expect(result.current).toBeNull();
+
+    // The backend finished late and reported a change: the item object is replaced.
+    mockedInvoke.mockResolvedValue(new Uint8Array([10, 20, 30]).buffer);
+    rerender({ revision: {} });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(result.current).toMatch(/^blob:mock-url/);
 
     vi.useRealTimers();
   });

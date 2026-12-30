@@ -24,7 +24,7 @@ export function ClipboardCard({ item, selected, onClick, quickIndex }: Clipboard
   const { t } = useTranslation();
   const showHud = useCopyHud((s) => s.show);
   const deleteItem = useClipboardStore((s) => s.deleteItem);
-  const modifierHeld = useClipboardStore((s) => s.modifierHeld);
+  const showQuickIndex = useClipboardStore((s) => s.modifierHeld && Boolean(quickIndex));
 
   const handleDoubleClick = () => {
     copyToClipboard(item).then(() => showHud());
@@ -55,7 +55,7 @@ export function ClipboardCard({ item, selected, onClick, quickIndex }: Clipboard
         onDoubleClick={handleDoubleClick}
       >
         {card}
-        {modifierHeld && quickIndex ? (
+        {showQuickIndex ? (
           <span className="absolute bottom-2 left-2 z-20 flex h-5 w-5 items-center justify-center rounded bg-primary/85 text-xs font-medium text-primary-foreground backdrop-blur-sm">
             {quickIndex}
           </span>

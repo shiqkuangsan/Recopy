@@ -18,7 +18,7 @@ export function ImageCard({ item, selected, onClick }: ImageCardProps) {
   const pressHandlers = createPressActionHandlers<HTMLDivElement>(onClick, {
     enableKeyboardHandler: true,
   });
-  const thumbnailUrl = useThumbnail(item.id);
+  const thumbnailUrl = useThumbnail(item.id, item);
 
   return (
     <div

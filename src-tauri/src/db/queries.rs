@@ -13,14 +13,13 @@ pub async fn insert_item(
     let mut tx = pool.begin().await?;
 
     sqlx::query(
-        "INSERT INTO clipboard_items (id, content_type, plain_text, rich_content, thumbnail, image_path, file_path, file_name, source_app, source_app_name, content_size, content_hash)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO clipboard_items (id, content_type, plain_text, rich_content, image_path, file_path, file_name, source_app, source_app_name, content_size, content_hash)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(item.content_type.as_str())
     .bind(&item.plain_text)
     .bind(&item.rich_content)
-    .bind(&item.thumbnail)
     .bind(&item.image_path)
     .bind(&item.file_path)
     .bind(item.file_name.as_deref().unwrap_or(""))
@@ -30,6 +29,14 @@ pub async fn insert_item(
     .bind(&item.content_hash)
     .execute(&mut *tx)
     .await?;
+
+    if let Some(thumbnail) = &item.thumbnail {
+        sqlx::query("INSERT INTO item_thumbnails (item_id, data) VALUES (?, ?)")
+            .bind(&id)
+            .bind(thumbnail)
+            .execute(&mut *tx)
+            .await?;
+    }
 
     tx.commit().await?;
 
@@ -125,6 +132,38 @@ pub async fn get_items(
             note_title: r.13,
         })
         .collect())
+}
+
+/// One row in the same shape as get_items, so the panel can merge a single change
+/// instead of reloading its whole page.
+pub async fn get_list_item(
+    pool: &SqlitePool,
+    id: &str,
+) -> Result<Option<ClipboardItem>, sqlx::Error> {
+    let row = sqlx::query_as::<_, (String, String, String, Option<String>, Option<String>, Option<String>, String, String, i64, String, bool, String, String, String)>(
+        "SELECT id, content_type, CASE WHEN content_type IN ('plain_text', 'rich_text') THEN substr(plain_text, 1, 1024) ELSE plain_text END AS plain_text, image_path, file_path, file_name, source_app, source_app_name, content_size, content_hash, is_favorited, created_at, updated_at, note_title
+         FROM clipboard_items WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|r| ClipboardItem {
+        id: r.0,
+        content_type: r.1,
+        plain_text: r.2,
+        thumbnail: None,
+        image_path: r.3,
+        file_path: r.4,
+        file_name: r.5,
+        source_app: r.6,
+        source_app_name: r.7,
+        content_size: r.8,
+        content_hash: r.9,
+        is_favorited: r.10,
+        created_at: r.11,
+        updated_at: r.12,
+        note_title: r.13,
+    }))
 }
 
 /// Get a single clipboard item by id.
@@ -431,25 +470,117 @@ async fn search_items_like(
         .collect())
 }
 
-/// Get the thumbnail blob for a single item.
+/// Get the thumbnail blob for a single item. Rows written by an older build keep
+/// theirs inline until `move_inline_thumbnails` reaches them.
 pub async fn get_thumbnail(pool: &SqlitePool, id: &str) -> Result<Option<Vec<u8>>, sqlx::Error> {
-    let row: Option<(Option<Vec<u8>>,)> =
-        sqlx::query_as("SELECT thumbnail FROM clipboard_items WHERE id = ?")
-            .bind(id)
-            .fetch_optional(pool)
-            .await?;
-    Ok(row.and_then(|r| r.0))
+    let row: (Option<Vec<u8>>,) = sqlx::query_as(
+        "SELECT COALESCE(
+             (SELECT data FROM item_thumbnails WHERE item_id = ?1),
+             (SELECT thumbnail FROM clipboard_items WHERE id = ?1))",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await?;
+    Ok(row.0)
 }
 
-/// Update the thumbnail for an existing clipboard item.
+/// Store the thumbnail of an existing clipboard item; a deleted item is a no-op.
 pub async fn update_thumbnail(
     pool: &SqlitePool,
     id: &str,
     thumbnail: &[u8],
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE clipboard_items SET thumbnail = ? WHERE id = ?")
-        .bind(thumbnail)
-        .bind(id)
+    sqlx::query(
+        "INSERT INTO item_thumbnails (item_id, data)
+         SELECT id, ? FROM clipboard_items WHERE id = ?
+         ON CONFLICT(item_id) DO UPDATE SET data = excluded.data",
+    )
+    .bind(thumbnail)
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+// ---- Storage maintenance ----
+
+/// Rows per transaction: short enough that a capture never waits noticeably.
+const THUMBNAIL_MOVE_BATCH: usize = 100;
+
+/// Move thumbnails still stored inside clipboard_items (written before migration 009,
+/// or by an older build since) into item_thumbnails. Each batch commits on its own,
+/// so an interrupted run resumes on the next start. Returns the number moved.
+pub async fn move_inline_thumbnails(pool: &SqlitePool) -> Result<usize, sqlx::Error> {
+    let ids: Vec<(String,)> =
+        sqlx::query_as("SELECT id FROM clipboard_items WHERE thumbnail IS NOT NULL")
+            .fetch_all(pool)
+            .await?;
+
+    for batch in ids.chunks(THUMBNAIL_MOVE_BATCH) {
+        let mut tx = pool.begin().await?;
+        for (id,) in batch {
+            sqlx::query(
+                "INSERT INTO item_thumbnails (item_id, data)
+                 SELECT id, thumbnail FROM clipboard_items
+                 WHERE id = ? AND thumbnail IS NOT NULL
+                 ON CONFLICT(item_id) DO NOTHING",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("UPDATE clipboard_items SET thumbnail = NULL WHERE id = ?")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+    }
+
+    Ok(ids.len())
+}
+
+/// Rebuild the file only when it is worth it: at least this much free space...
+const COMPACT_MIN_FREE_BYTES: i64 = 32 * 1024 * 1024;
+/// ...making up at least one page in this many.
+const COMPACT_MIN_FREE_RATIO: i64 = 4;
+/// Moving this many thumbnails (~10 MB) also leaves the rows scattered. The moved blobs
+/// reuse the pages they free, so the free-space test alone would miss it.
+const COMPACT_MIN_MOVED: usize = 200;
+
+/// Defragment the database once deletions have left it mostly holes, or `moved`
+/// thumbnails have spread its rows out: scattered rows turn every cold read into random
+/// I/O. Readers keep working; writers wait on `busy_timeout`. Returns the bytes
+/// released, if it ran.
+pub async fn compact_if_fragmented(
+    pool: &SqlitePool,
+    moved: usize,
+) -> Result<Option<i64>, sqlx::Error> {
+    let (page_size, pages, free): (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT page_size FROM pragma_page_size),
+                (SELECT page_count FROM pragma_page_count),
+                (SELECT freelist_count FROM pragma_freelist_count)",
+    )
+    .fetch_one(pool)
+    .await?;
+    let mostly_holes =
+        free * page_size >= COMPACT_MIN_FREE_BYTES && free * COMPACT_MIN_FREE_RATIO >= pages;
+    if !mostly_holes && moved < COMPACT_MIN_MOVED {
+        return Ok(None);
+    }
+
+    sqlx::query("VACUUM").execute(pool).await?;
+    // The rebuild went through the WAL; hand that disk space back as well.
+    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+        .execute(pool)
+        .await?;
+    Ok(Some(free * page_size))
+}
+
+/// Pull the pages a search scans back into the OS cache. Called when the panel opens,
+/// so a disk read after hours of idling happens before the user finishes typing.
+pub async fn prewarm_search(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    // note_title is the last column: reaching it reads each whole row.
+    sqlx::query("SELECT count(*) FROM clipboard_items WHERE note_title = char(1)")
         .execute(pool)
         .await?;
     Ok(())
