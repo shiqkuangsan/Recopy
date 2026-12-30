@@ -23,7 +23,11 @@ async function importFresh() {
   // Re-import to get a fresh module-level thumbnailCache each time
   vi.resetModules();
   const mod = await import("../useThumbnail");
-  return { useThumbnail: mod.useThumbnail, __test__: mod.__test__ };
+  return {
+    useThumbnail: mod.useThumbnail,
+    forgetThumbnails: mod.forgetThumbnails,
+    __test__: mod.__test__,
+  };
 }
 
 describe("useThumbnail", () => {
@@ -190,6 +194,26 @@ describe("useThumbnail", () => {
     expect(result.current).toMatch(/^blob:mock-url/);
 
     vi.useRealTimers();
+  });
+
+  it("fetches a redrawn thumbnail once the old one is forgotten", async () => {
+    const { useThumbnail, forgetThumbnails, __test__ } = await importFresh();
+    __test__.lruSet("edited", "blob:old");
+    __test__.lruSet("other", "blob:other");
+    mockedInvoke.mockResolvedValue(new Uint8Array([1, 2, 3]).buffer);
+    const { result, rerender } = renderHook(({ revision }) => useThumbnail("edited", revision), {
+      initialProps: { revision: {} },
+    });
+    expect(result.current).toBe("blob:old");
+
+    forgetThumbnails("edited");
+    rerender({ revision: {} });
+    await vi.waitFor(() => expect(result.current).toBe("blob:mock-url-3"));
+    expect(revokeObjectURLMock).toHaveBeenCalledWith("blob:old");
+    expect(__test__.thumbnailCache.has("other")).toBe(true);
+
+    forgetThumbnails();
+    expect(__test__.thumbnailCache.size).toBe(0);
   });
 
   it("should cancel pending retries on unmount", async () => {

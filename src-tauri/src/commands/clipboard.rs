@@ -1,8 +1,14 @@
-use crate::clipboard as clip_util;
+use crate::clipboard::{
+    self as clip_util,
+    file_kind::FileKind,
+    files::{CapturedFiles, SOURCE_MISSING, resolve},
+    preview::PreviewMode,
+};
+use crate::commands::files as file_cmd;
 use crate::db::{
     DbPool,
     models::{
-        ClipboardItem, ContentType, FilePreviewData, ItemDetail, NewClipboardItem, PreviewClosing,
+        ClipboardItem, ContentType, ItemDetail, ItemExtras, NewClipboardItem, PreviewClosing,
         PreviewResponse, PreviewState,
     },
     queries,
@@ -12,6 +18,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 static HUD_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Counts preview requests: looking at a file takes time, and only the latest request may
+/// change the window.
+static PREVIEW_REQUEST: AtomicU64 = AtomicU64::new(0);
+
+/// Make every preview still being prepared stale. Returns the number of the new request.
+pub fn next_preview_request() -> u64 {
+    PREVIEW_REQUEST.fetch_add(1, Ordering::SeqCst) + 1
+}
 
 /// Get clipboard items with optional filters.
 #[tauri::command]
@@ -58,20 +73,6 @@ pub async fn search_clipboard_items(
         .map_err(|e| e.to_string())
 }
 
-/// Get the thumbnail for a single clipboard item (lazy loading).
-/// Raw binary response (ArrayBuffer in JS); `Vec<u8>` would serialize as a JSON
-/// number array several times the PNG size. Empty body = not generated yet.
-#[tauri::command]
-pub async fn get_thumbnail(
-    db: State<'_, DbPool>,
-    id: String,
-) -> Result<tauri::ipc::Response, String> {
-    let bytes = queries::get_thumbnail(&db.0, &id)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(tauri::ipc::Response::new(bytes.unwrap_or_default()))
-}
-
 /// Internal helper to load full item detail from DB.
 async fn load_item_detail(db: &DbPool, id: &str) -> Result<ItemDetail, String> {
     let row = queries::get_item_detail(&db.0, id)
@@ -100,6 +101,8 @@ async fn load_item_detail(db: &DbPool, id: &str) -> Result<ItemDetail, String> {
         file_path,
         file_name,
         content_size,
+        file: None,
+        revision: 0,
     })
 }
 
@@ -109,27 +112,45 @@ pub async fn get_item_detail(db: State<'_, DbPool>, id: String) -> Result<ItemDe
     load_item_detail(&db, &id).await
 }
 
-/// Delete a clipboard item and remove its original image file if present.
+/// Best effort, in the background: startup cleanup catches whatever stays behind.
+fn remove_owned_paths(paths: Vec<String>) {
+    if !paths.is_empty() {
+        tokio::task::spawn_blocking(move || {
+            for path in paths {
+                clip_util::storage::remove_owned(path.as_ref());
+            }
+        });
+    }
+}
+
+/// Like remove_owned_paths, after deleting many rows: one of them may have been favorited
+/// or copied again since the paths were listed, and then it is still there.
+pub async fn remove_abandoned_paths(pool: &sqlx::SqlitePool, mut paths: Vec<String>) {
+    if paths.is_empty() {
+        return;
+    }
+    match queries::get_all_owned_paths(pool).await {
+        Ok(owned) => {
+            let owned: std::collections::HashSet<_> = owned.into_iter().collect();
+            paths.retain(|path| !owned.contains(path));
+            remove_owned_paths(paths);
+        }
+        Err(e) => log::warn!("Left files for the next startup cleanup: {}", e),
+    }
+}
+
+/// Delete a clipboard item together with its original image and file copies.
 #[tauri::command]
 pub async fn delete_clipboard_item(db: State<'_, DbPool>, id: String) -> Result<(), String> {
-    // Capture image_path before deleting the DB row
-    let image_path = queries::get_image_path_by_id(&db.0, &id)
+    // Read before the row that names them is gone
+    let owned = queries::get_owned_paths_by_id(&db.0, &id)
         .await
         .map_err(|e| e.to_string())?;
 
     queries::delete_item(&db.0, &id)
         .await
         .map_err(|e| e.to_string())?;
-
-    // Async file removal — best-effort, does not fail the command
-    if let Some(path) = image_path {
-        tokio::spawn(async move {
-            if let Err(e) = tokio::fs::remove_file(&path).await {
-                log::warn!("Failed to delete image file {}: {}", path, e);
-            }
-        });
-    }
-
+    remove_owned_paths(owned);
     Ok(())
 }
 
@@ -146,33 +167,57 @@ pub async fn paste_clipboard_item(
         .map_err(|e| e.to_string())?
         .ok_or("Item not found")?;
 
-    let (content_type, plain_text, rich_content, image_path, file_path) = row;
-
-    // Skip self-monitoring for this clipboard write (clear flag on failure)
-    crate::set_skip_next_clipboard_change();
-    if let Err(e) = write_to_clipboard(
-        &app,
-        &content_type,
-        &plain_text,
-        &rich_content,
-        &image_path,
-        &file_path,
-    )
-    .await
-    {
-        crate::clear_skip_next_clipboard_change();
-        return Err(e);
+    let (content_type, plain_text, rich_content, image_path, _file_path) = row;
+    match content_type.as_str() {
+        "image" => {
+            let path = image_path.ok_or("Image original is unavailable")?;
+            let bytes = tokio::fs::read(&path).await.map_err(|e| {
+                log::warn!("Failed to read image {}: {}", path, e);
+                SOURCE_MISSING
+            })?;
+            write_image(&app, bytes).await?;
+        }
+        "file" => {
+            let paths = available_paths(&db, &id).await?;
+            write_own(tauri_plugin_clipboard_x::write_files(paths)).await?;
+        }
+        "rich_text" if rich_content.is_some() => {
+            let html = String::from_utf8_lossy(&rich_content.unwrap_or_default()).to_string();
+            // write_html(text, html) — first arg is plain text fallback, second is HTML
+            write_own(tauri_plugin_clipboard_x::write_html(plain_text, html)).await?;
+        }
+        _ => write_own(tauri_plugin_clipboard_x::write_text(plain_text)).await?,
     }
 
     if auto_paste.unwrap_or(true) {
-        // Resign keyboard focus so the previous app receives the Cmd+V
-        crate::platform::platform_resign_before_paste(&app);
-        simulate_paste();
-        // Now hide the panel (via hide_main_window to emit recopy-hide event)
-        crate::hide_main_window(&app);
+        paste_and_hide(&app);
     }
-
     Ok(())
+}
+
+/// Paste the stored thumbnail, all that is left of a picture whose file is gone.
+#[tauri::command]
+pub async fn paste_thumbnail(
+    app: AppHandle,
+    db: State<'_, DbPool>,
+    id: String,
+) -> Result<(), String> {
+    let bytes = queries::get_thumbnail(&db.0, &id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("Thumbnail is unavailable")?;
+    write_image(&app, bytes).await?;
+    paste_and_hide(&app);
+    Ok(())
+}
+
+/// Send the paste keystroke to the previous app and hide the panel.
+fn paste_and_hide(app: &AppHandle) {
+    // Resign keyboard focus so the previous app receives the Cmd+V
+    crate::platform::platform_resign_before_paste(app);
+    simulate_paste();
+    // Now hide the panel (via hide_main_window to emit recopy-hide event)
+    crate::hide_main_window(app);
 }
 
 /// Paste as plain text only (strip rich formatting).
@@ -189,18 +234,8 @@ pub async fn paste_as_plain_text(
 
     let (_content_type, plain_text, _rich_content, _image_path, _file_path) = row;
 
-    // Skip self-monitoring for this clipboard write (clear flag on failure)
-    crate::set_skip_next_clipboard_change();
-    if let Err(e) = tauri_plugin_clipboard_x::write_text(plain_text).await {
-        crate::clear_skip_next_clipboard_change();
-        return Err(format!("Failed to write text: {}", e));
-    }
-
-    // Resign keyboard focus so the previous app receives the Cmd+V
-    crate::platform::platform_resign_before_paste(&app);
-    simulate_paste();
-    // Now hide the panel (via hide_main_window to emit recopy-hide event)
-    crate::hide_main_window(&app);
+    write_own(tauri_plugin_clipboard_x::write_text(plain_text)).await?;
+    paste_and_hide(&app);
     Ok(())
 }
 
@@ -211,14 +246,7 @@ pub async fn copy_text_to_clipboard(text: String) -> Result<(), String> {
         return Err("Cannot copy empty text".to_string());
     }
 
-    // Keep internal copy actions from creating a new clipboard-history item.
-    crate::set_skip_next_clipboard_change();
-    if let Err(e) = tauri_plugin_clipboard_x::write_text(text).await {
-        crate::clear_skip_next_clipboard_change();
-        return Err(format!("Failed to write text: {}", e));
-    }
-
-    Ok(())
+    write_own(tauri_plugin_clipboard_x::write_text(text)).await
 }
 
 fn normalize_note_title(title: &str) -> Result<String, String> {
@@ -274,64 +302,64 @@ pub async fn toggle_favorite(db: State<'_, DbPool>, id: String) -> Result<bool, 
     Ok(new_val)
 }
 
-/// Write content to system clipboard based on type.
-async fn write_to_clipboard(
-    _app: &AppHandle,
-    content_type: &str,
-    plain_text: &str,
-    rich_content: &Option<Vec<u8>>,
-    image_path: &Option<String>,
-    file_path: &Option<String>,
-) -> Result<(), String> {
-    match content_type {
-        "image" => {
-            if let Some(path) = image_path {
-                let file_size = tokio::fs::metadata(path)
-                    .await
-                    .map(|m| m.len())
-                    .unwrap_or(0);
-                log::info!("Pasting image from path: {} ({}B)", path, file_size);
-                #[cfg(target_os = "macos")]
-                {
-                    crate::platform::platform_write_image_to_pasteboard(_app, path).await?;
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    tauri_plugin_clipboard_x::write_image(path.clone())
-                        .await
-                        .map_err(|e| format!("Failed to write image: {}", e))?;
-                }
-            } else {
-                return Err("Image original is unavailable".into());
-            }
-        }
-        "file" => {
-            if let Some(path) = file_path {
-                tauri_plugin_clipboard_x::write_files(vec![path.clone()])
-                    .await
-                    .map_err(|e| format!("Failed to write files: {}", e))?;
-            }
-        }
-        "rich_text" => {
-            if let Some(html_bytes) = rich_content {
-                let html = String::from_utf8_lossy(html_bytes).to_string();
-                // write_html(text, html) — first arg is plain text fallback, second is HTML
-                tauri_plugin_clipboard_x::write_html(plain_text.to_string(), html)
-                    .await
-                    .map_err(|e| format!("Failed to write HTML: {}", e))?;
-            } else {
-                tauri_plugin_clipboard_x::write_text(plain_text.to_string())
-                    .await
-                    .map_err(|e| format!("Failed to write text: {}", e))?;
-            }
-        }
-        _ => {
-            tauri_plugin_clipboard_x::write_text(plain_text.to_string())
-                .await
-                .map_err(|e| format!("Failed to write text: {}", e))?;
-        }
+/// Write to the system clipboard without recording it as something the user copied.
+async fn write_own(write: impl Future<Output = Result<(), String>>) -> Result<(), String> {
+    crate::set_skip_next_clipboard_change();
+    write.await.map_err(|e| {
+        crate::clear_skip_next_clipboard_change();
+        format!("Failed to write to the clipboard: {}", e)
+    })
+}
+
+/// Put a picture on the clipboard as PNG, the one format every app takes.
+async fn write_image(_app: &AppHandle, bytes: Vec<u8>) -> Result<(), String> {
+    let png = if bytes.starts_with(b"\x89PNG") {
+        bytes
+    } else {
+        tokio::task::spawn_blocking(move || clip_util::to_png(&bytes))
+            .await
+            .map_err(|e| e.to_string())??
+    };
+    #[cfg(target_os = "macos")]
+    {
+        write_own(crate::platform::platform_write_image_to_pasteboard(
+            _app, png,
+        ))
+        .await
     }
-    Ok(())
+    #[cfg(not(target_os = "macos"))]
+    {
+        // The plugin only reads images from disk.
+        let file = std::env::temp_dir().join(format!("recopy-{}.png", uuid::Uuid::new_v4()));
+        tokio::fs::write(&file, png)
+            .await
+            .map_err(|e| e.to_string())?;
+        let path = file.to_string_lossy().to_string();
+        let result = write_own(tauri_plugin_clipboard_x::write_image(path)).await;
+        let _ = tokio::fs::remove_file(&file).await;
+        result
+    }
+}
+
+/// Where the item's files can be read now, skipping lost ones. An error if none is left:
+/// a clipboard full of dead paths would look like a successful paste of nothing.
+async fn available_paths(db: &DbPool, id: &str) -> Result<Vec<String>, String> {
+    let location = queries::get_file_location(&db.0, id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("Item not found")?;
+    let paths: Vec<String> = file_cmd::for_action(move || {
+        resolve(&location)
+            .into_iter()
+            .filter_map(|file| file.available)
+            .map(|path| path.to_string_lossy().to_string())
+            .collect()
+    })
+    .await?;
+    if paths.is_empty() {
+        return Err(SOURCE_MISSING.into());
+    }
+    Ok(paths)
 }
 
 /// Simulate Ctrl+V / Cmd+V paste via platform-specific mechanism.
@@ -564,11 +592,11 @@ fn emit_bulk_change(app: &AppHandle) {
     let _ = app.emit("clipboard-changed", serde_json::json!({}));
 }
 
-/// Clear all clipboard history (preserve favorites), removing image files from disk.
+/// Clear all clipboard history (preserve favorites), including stored images and file copies.
 #[tauri::command]
 pub async fn clear_history(app: AppHandle, db: State<'_, DbPool>) -> Result<i64, String> {
-    // Collect image paths before deleting rows
-    let image_paths = queries::get_non_favorited_image_paths(&db.0)
+    // Read before the rows that name them are gone
+    let owned = queries::get_non_favorited_owned_paths(&db.0)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -576,22 +604,11 @@ pub async fn clear_history(app: AppHandle, db: State<'_, DbPool>) -> Result<i64,
         .await
         .map_err(|e| e.to_string())?;
     emit_bulk_change(&app);
-
-    // Async file removal — best-effort
-    if !image_paths.is_empty() {
-        tokio::spawn(async move {
-            for path in image_paths {
-                if let Err(e) = tokio::fs::remove_file(&path).await {
-                    log::warn!("Failed to delete image file {}: {}", path, e);
-                }
-            }
-        });
-    }
-
+    remove_abandoned_paths(&db.0, owned).await;
     Ok(count)
 }
 
-/// Run retention cleanup based on current settings, removing image files from disk.
+/// Run retention cleanup based on current settings, including stored images and file copies.
 #[tauri::command]
 pub async fn run_retention_cleanup(app: AppHandle, db: State<'_, DbPool>) -> Result<i64, String> {
     let policy = queries::get_setting(&db.0, "retention_policy")
@@ -611,8 +628,8 @@ pub async fn run_retention_cleanup(app: AppHandle, db: State<'_, DbPool>) -> Res
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(0);
 
-    // Collect image paths before deleting rows
-    let image_paths = queries::get_retention_overflow_image_paths(&db.0, &policy, days, count)
+    // Read before the rows that name them are gone
+    let owned = queries::get_retention_overflow_owned_paths(&db.0, &policy, days, count)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -620,28 +637,17 @@ pub async fn run_retention_cleanup(app: AppHandle, db: State<'_, DbPool>) -> Res
         .await
         .map_err(|e| e.to_string())?;
     emit_bulk_change(&app);
-
-    // Async file removal — best-effort
-    if !image_paths.is_empty() {
-        tokio::spawn(async move {
-            for path in image_paths {
-                if let Err(e) = tokio::fs::remove_file(&path).await {
-                    log::warn!("Failed to delete image file {}: {}", path, e);
-                }
-            }
-        });
-    }
-
+    remove_abandoned_paths(&db.0, owned).await;
     Ok(deleted)
 }
 
-/// Scan for orphan image files on disk not referenced in the DB and delete them.
+/// Delete stored images and file copies that no item refers to.
 /// Called once at startup as a best-effort GC; errors are only logged, never fatal.
-pub async fn cleanup_orphan_images(app: &AppHandle) {
+pub async fn cleanup_orphan_files(app: &AppHandle) {
     let app_data_dir = match app.path().app_data_dir() {
         Ok(d) => d,
         Err(e) => {
-            log::warn!("cleanup_orphan_images: could not get app_data_dir: {}", e);
+            log::warn!("cleanup_orphan_files: could not get app_data_dir: {}", e);
             return;
         }
     };
@@ -652,66 +658,22 @@ pub async fn cleanup_orphan_images(app: &AppHandle) {
     };
 
     let known_paths: std::collections::HashSet<String> =
-        match queries::get_all_image_paths(&pool.0).await {
+        match queries::get_all_owned_paths(&pool.0).await {
             Ok(paths) => paths.into_iter().collect(),
             Err(e) => {
-                log::warn!("cleanup_orphan_images: failed to query DB: {}", e);
+                log::warn!("cleanup_orphan_files: failed to query DB: {}", e);
                 return;
             }
         };
 
     let scan = tokio::task::spawn_blocking(move || {
-        let images_dir = app_data_dir.join("images");
-        if !images_dir.exists() {
-            return;
-        }
-
-        // Walk `images/{YYYY-MM}/` subdirectories
-        let month_dirs = match std::fs::read_dir(&images_dir) {
-            Ok(d) => d,
-            Err(e) => {
-                log::warn!("cleanup_orphan_images: cannot read images dir: {}", e);
-                return;
-            }
-        };
-
-        let mut orphan_count = 0u32;
-        for month_entry in month_dirs.flatten() {
-            let month_path = month_entry.path();
-            if !month_path.is_dir() {
-                continue;
-            }
-            let files = match std::fs::read_dir(&month_path) {
-                Ok(d) => d,
-                Err(_) => continue,
-            };
-            for file_entry in files.flatten() {
-                let file_path = file_entry.path();
-                let path_str = file_path.to_string_lossy().to_string();
-                if !known_paths.contains(&path_str) {
-                    if let Err(e) = std::fs::remove_file(&file_path) {
-                        log::warn!(
-                            "cleanup_orphan_images: failed to remove {}: {}",
-                            path_str,
-                            e
-                        );
-                    } else {
-                        orphan_count += 1;
-                    }
-                }
-            }
-        }
-
-        if orphan_count > 0 {
-            log::info!(
-                "cleanup_orphan_images: removed {} orphan file(s)",
-                orphan_count
-            );
-        }
+        clip_util::storage::remove_orphans(&app_data_dir, &known_paths)
     })
     .await;
-    if let Err(error) = scan {
-        log::warn!("Image cleanup worker failed: {}", error);
+    match scan {
+        Ok(0) => {}
+        Ok(removed) => log::info!("cleanup_orphan_files: removed {} orphan(s)", removed),
+        Err(error) => log::warn!("Orphan cleanup worker failed: {}", error),
     }
 }
 
@@ -727,10 +689,22 @@ pub async fn show_preview_window(
     closing: State<'_, PreviewClosing>,
     id: String,
 ) -> Result<(), String> {
+    let request = next_preview_request();
     // Cancel any in-progress close animation
     closing.0.store(false, std::sync::atomic::Ordering::SeqCst);
 
-    let detail = load_item_detail(&db, &id).await?;
+    let mut detail = load_item_detail(&db, &id).await?;
+    if detail.content_type == "file" {
+        let file = file_cmd::build_preview(&db.0, &id).await?;
+        // The configured `**` scope leaves out hidden directories. Allow this one file
+        // instead of all of them.
+        if let Some(path) = &file.path
+            && let Err(e) = app.asset_protocol_scope().allow_file(path)
+        {
+            log::warn!("Failed to allow a file for preview: {}", e);
+        }
+        detail.file = Some(file);
+    }
 
     let panel_position = crate::cached_setting(&app, "panel_position", "bottom");
 
@@ -778,6 +752,10 @@ pub async fn show_preview_window(
     })()
     .unwrap_or((1920.0, 800.0));
 
+    if PREVIEW_REQUEST.load(Ordering::SeqCst) != request {
+        return Ok(());
+    }
+
     let (width, height) = calculate_preview_size(&detail, available_w, available_h);
 
     // Store in state so PreviewPage can poll via get_current_preview
@@ -812,9 +790,11 @@ pub fn get_current_preview(
     preview_state: State<'_, PreviewState>,
     closing: State<'_, PreviewClosing>,
     known_id: Option<String>,
+    known_revision: Option<u64>,
 ) -> Result<PreviewResponse, String> {
     Ok(preview_state.snapshot(
         known_id.as_deref(),
+        known_revision.unwrap_or(0),
         closing.0.load(std::sync::atomic::Ordering::SeqCst),
     ))
 }
@@ -829,6 +809,8 @@ pub async fn animate_close_preview(
     if closing.0.load(std::sync::atomic::Ordering::SeqCst) {
         return Ok(());
     }
+
+    next_preview_request();
 
     // Signal frontend to play exit animation. The flag alone would reach the page
     // on its next poll (up to 100ms late), so also push it via eval right away.
@@ -867,7 +849,7 @@ fn calculate_preview_size(detail: &ItemDetail, available_w: f64, available_h: f6
     // Padding for text types: outer p-3 (24) + ReadableCard p-4 (32) = 56
     let text_pad = 56.0;
     let content_width = 600.0;
-    let line_height = 22.0; // matches text-sm leading-relaxed
+    let line_height = 22.75; // text-sm (14px) leading-relaxed (1.625)
     let min_h = 240.0;
     let max_w = available_w * 0.7;
     let max_h = available_h.max(min_h);
@@ -883,7 +865,7 @@ fn calculate_preview_size(detail: &ItemDetail, available_w: f64, available_h: f6
     match detail.content_type.as_str() {
         "image" => {
             if let Some(ref path) = detail.image_path
-                && let Ok((w, h)) = image::image_dimensions(path)
+                && let Some((w, h)) = clip_util::image_file_dimensions(path.as_ref())
             {
                 let (iw, ih) = fit_image(w, h, max_w - img_chrome_x, max_h - img_chrome_y, min_h);
                 return (iw + img_chrome_x, ih + img_chrome_y);
@@ -907,29 +889,47 @@ fn calculate_preview_size(detail: &ItemDetail, available_w: f64, available_h: f6
             (content_width, height)
         }
         "file" => {
-            if let Some(ref path) = detail.file_path {
-                let ext = std::path::Path::new(path)
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("")
-                    .to_lowercase();
-                if TEXT_EXTENSIONS.contains(&ext.as_str()) {
-                    let effective_lines =
-                        estimate_display_lines(&detail.plain_text, content_width - text_pad)
-                            .max(10);
-                    let height = (effective_lines as f64 * line_height + text_pad + img_chrome_y)
-                        .clamp(min_h, max_h);
-                    return (content_width, height);
+            let info = (400.0, 300.0 + img_chrome_y);
+            let Some(file) = &detail.file else {
+                return info;
+            };
+            match file.mode {
+                PreviewMode::Image | PreviewMode::Video | PreviewMode::Page => {
+                    let Some((w, h)) = file.dimensions else {
+                        return (600.0, 480.0);
+                    };
+                    let (w, h) = fit_image(w, h, max_w - img_chrome_x, max_h - img_chrome_y, min_h);
+                    (w + img_chrome_x, h + img_chrome_y)
                 }
-                if IMAGE_EXTENSIONS.contains(&ext.as_str())
-                    && let Ok((w, h)) = image::image_dimensions(path)
-                {
-                    let (iw, ih) =
-                        fit_image(w, h, max_w - img_chrome_x, max_h - img_chrome_y, min_h);
-                    return (iw + img_chrome_x, ih + img_chrome_y);
+                PreviewMode::Pdf => {
+                    let ratio = file.dimensions.map_or(0.75, |(w, h)| w as f64 / h as f64);
+                    let width = (max_h - img_chrome_y) * ratio + img_chrome_x;
+                    (width.clamp(560.0, 1000.0).min(max_w), max_h)
                 }
+                PreviewMode::Audio => (420.0, 220.0),
+                PreviewMode::Text | PreviewMode::Markdown => {
+                    let width = 720.0_f64.min(max_w);
+                    let text = file.text.as_ref().map_or("", |text| &text.content);
+                    let lines = estimate_display_lines(text, width - text_pad) as f64;
+                    let height = lines * line_height + text_pad + img_chrome_y;
+                    (width, height.clamp(min_h, max_h))
+                }
+                PreviewMode::Table => {
+                    let text = file.text.as_ref().map_or("", |text| &text.content);
+                    // TablePreview's cells, header included: text-sm (20) + py-1.5 (12) + border (1)
+                    let height = text.lines().count() as f64 * 33.0 + text_pad + img_chrome_y;
+                    (860.0_f64.min(max_w), height.clamp(min_h, max_h))
+                }
+                PreviewMode::List => {
+                    let count = file
+                        .entries
+                        .as_ref()
+                        .map_or(0, |entries| entries.items.len());
+                    let height = count as f64 * 30.0 + img_chrome_y + 24.0;
+                    (520.0_f64.min(max_w), height.clamp(min_h, max_h))
+                }
+                PreviewMode::Info => info,
             }
-            (400.0, 300.0 + img_chrome_y)
         }
         "link" => {
             let effective_lines =
@@ -952,7 +952,8 @@ fn estimate_display_lines(text: &str, available_width: f64) -> usize {
 
     let mut total_lines = 0;
     for line in text.lines() {
-        let char_count = line.chars().count();
+        // CJK characters take two columns
+        let char_count: usize = line.chars().map(|c| 1 + usize::from(c >= '\u{2e80}')).sum();
         if char_count == 0 {
             total_lines += 1; // empty line still takes 1 row
         } else {
@@ -961,105 +962,6 @@ fn estimate_display_lines(text: &str, available_width: f64) -> usize {
         }
     }
     total_lines.max(1)
-}
-
-/// Text file extensions that should be rendered as code/text in preview.
-const TEXT_EXTENSIONS: &[&str] = &[
-    "txt",
-    "md",
-    "json",
-    "js",
-    "ts",
-    "jsx",
-    "tsx",
-    "py",
-    "rs",
-    "css",
-    "html",
-    "xml",
-    "yaml",
-    "yml",
-    "toml",
-    "log",
-    "csv",
-    "sh",
-    "bash",
-    "zsh",
-    "fish",
-    "c",
-    "cpp",
-    "h",
-    "hpp",
-    "java",
-    "kt",
-    "go",
-    "rb",
-    "php",
-    "swift",
-    "sql",
-    "env",
-    "gitignore",
-    "dockerfile",
-    "makefile",
-    "conf",
-    "ini",
-    "cfg",
-];
-
-/// Image file extensions that should be rendered as images in preview.
-const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg"];
-
-/// Read file content for preview (first N bytes, up to 200 lines).
-#[tauri::command]
-pub async fn read_file_preview(
-    path: String,
-    max_bytes: Option<usize>,
-) -> Result<FilePreviewData, String> {
-    let max = max_bytes.unwrap_or(50 * 1024); // default 50KB
-    let path_ref = std::path::Path::new(&path);
-
-    if !path_ref.exists() {
-        return Err("File not found".to_string());
-    }
-
-    let metadata = tokio::fs::metadata(path_ref)
-        .await
-        .map_err(|e| e.to_string())?;
-    let file_size = metadata.len() as usize;
-
-    // Read up to max bytes
-    let bytes = if file_size <= max {
-        tokio::fs::read(path_ref).await.map_err(|e| e.to_string())?
-    } else {
-        let mut buf = vec![0u8; max];
-        use tokio::io::AsyncReadExt;
-        let mut f = tokio::fs::File::open(path_ref)
-            .await
-            .map_err(|e| e.to_string())?;
-        let n = f.read(&mut buf).await.map_err(|e| e.to_string())?;
-        buf.truncate(n);
-        buf
-    };
-
-    // Try to interpret as UTF-8 text
-    let content = String::from_utf8_lossy(&bytes);
-
-    // Limit to 200 lines
-    let mut lines: Vec<&str> = content.lines().collect();
-    let total_lines = lines.len();
-    let truncated_by_lines = total_lines > 200;
-    if truncated_by_lines {
-        lines.truncate(200);
-    }
-
-    let text = lines.join("\n");
-    let truncated = file_size > max || truncated_by_lines;
-
-    Ok(FilePreviewData {
-        content: text,
-        truncated,
-        total_lines,
-    })
 }
 
 /// Hide the main window (works with NSPanel on macOS).
@@ -1136,47 +1038,109 @@ pub async fn open_settings_window(app: AppHandle, db: State<'_, DbPool>) -> Resu
     Ok(())
 }
 
-/// Check if a file path has an image extension.
-fn is_image_file(path: &str) -> bool {
-    let lower = path.to_lowercase();
-    lower.ends_with(".png")
-        || lower.ends_with(".jpg")
-        || lower.ends_with(".jpeg")
-        || lower.ends_with(".gif")
-        || lower.ends_with(".webp")
-        || lower.ends_with(".bmp")
-        || lower.ends_with(".tiff")
-        || lower.ends_with(".tif")
-        || lower.ends_with(".ico")
+/// What the monitor read from the system clipboard.
+pub struct CapturedClipboard {
+    pub content_type: ContentType,
+    /// Identifies the content; for images, the original itself.
+    pub content: Vec<u8>,
+    pub plain_text: String,
+    pub rich_content: Option<Vec<u8>>,
+    pub files: Option<CapturedFiles>,
+}
+
+impl CapturedClipboard {
+    pub fn new(content_type: ContentType, content: Vec<u8>, plain_text: String) -> Self {
+        Self {
+            content_type,
+            content,
+            plain_text,
+            rich_content: None,
+            files: None,
+        }
+    }
 }
 
 /// Process and store a new clipboard entry from the monitoring system.
 /// Called internally, not directly from frontend.
-#[allow(clippy::too_many_arguments)]
 pub async fn process_clipboard_change(
     app: &AppHandle,
-    content_type: ContentType,
-    content: Vec<u8>,
-    plain_text: Option<String>,
-    rich_content: Option<Vec<u8>>,
-    file_path: Option<String>,
-    file_name: Option<String>,
-    source_app: String,
-    source_app_name: String,
+    captured: CapturedClipboard,
 ) -> Result<Option<String>, String> {
+    let snapshot = captured
+        .files
+        .as_ref()
+        .and_then(|files| files.snapshot_dir.clone());
+    let reference = captured
+        .files
+        .as_ref()
+        .filter(|files| files.snapshot_dir.is_none())
+        .map(|files| (files.kind, files.size));
+    let result = store_captured(app, captured).await;
+    // A reference is recognized by its path, so the file may be a different one by now.
+    if let Some((kind, size)) = reference
+        && let Ok(Some((id, false))) = &result
+    {
+        refresh_reference(app, id, kind, size).await;
+    }
+    // A copy made for this capture belongs to nobody unless a new item took it. After an
+    // error that is not certain; the cleanup at the next start decides.
+    if let Some(dir) = snapshot
+        && matches!(result, Ok(None | Some((_, false))))
+    {
+        remove_owned_paths(vec![dir.to_string_lossy().to_string()]);
+    }
+    result.map(|stored| stored.map(|(id, _)| id))
+}
+
+/// Record what a file is like now that it was copied again.
+async fn refresh_reference(app: &AppHandle, id: &str, kind: FileKind, size: Option<u64>) {
+    let pool = app.state::<DbPool>().0.clone();
+    if let Some(size) = size
+        && let Err(e) = queries::update_file_facts(&pool, id, kind.as_str(), size as i64).await
+    {
+        log::warn!("Failed to update a file's size: {}", e);
+    }
+    if !kind.has_thumbnail() {
+        return;
+    }
+    let (app, id) = (app.clone(), id.to_string());
+    tauri::async_runtime::spawn(async move {
+        match file_cmd::redraw_thumbnail(&pool, &id).await {
+            Ok(true) => {
+                let _ = app.emit(
+                    "clipboard-changed",
+                    serde_json::json!({ "id": id, "redrawn": true }),
+                );
+            }
+            Ok(false) => {}
+            Err(e) => log::warn!("Failed to redraw thumbnail: {}", e),
+        }
+    });
+}
+
+/// Returns the item's id and whether it is a new one.
+async fn store_captured(
+    app: &AppHandle,
+    captured: CapturedClipboard,
+) -> Result<Option<(String, bool)>, String> {
+    let CapturedClipboard {
+        content_type,
+        content,
+        plain_text,
+        rich_content,
+        files,
+    } = captured;
     let db = app.state::<DbPool>();
 
-    // The capture side already dropped clips over this limit.
-    let max_size_mb = queries::get_setting(&db.0, "max_item_size_mb")
-        .await
-        .unwrap_or(None)
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(clip_util::DEFAULT_MAX_ITEM_SIZE_MB);
     let payload_bytes = clip_util::payload_size(&content, rich_content.as_deref());
 
     // Compute hash for dedup
     let hash =
         clip_util::content_identity(content_type.as_str(), &content, rich_content.as_deref());
+
+    if let Some(fresh) = files.as_ref().and_then(|files| files.snapshot_dir.as_ref()) {
+        file_cmd::release_edited_copies(&db.0, &hash, fresh).await?;
+    }
 
     // Dedup check
     if let Some(existing_id) = queries::find_and_bump_by_hash(&db.0, &hash)
@@ -1184,7 +1148,8 @@ pub async fn process_clipboard_change(
         .map_err(|e| e.to_string())?
     {
         log::info!("Duplicate content detected, bumped item {}", existing_id);
-        return Ok(Some(existing_id));
+        file_cmd::retry_thumbnail(&existing_id);
+        return Ok(Some((existing_id, false)));
     }
 
     // Preserve exact pre-v2 records and their notes/favorites without rewriting history.
@@ -1197,53 +1162,77 @@ pub async fn process_clipboard_change(
     .await
     .map_err(|e| e.to_string())?
     {
-        return Ok(Some(existing_id));
+        return Ok(Some((existing_id, false)));
     }
 
-    // Process image: generate thumbnail and save original (off the async runtime)
-    // Note: For file-type images, thumbnail is generated asynchronously after insert (see below)
-    let (thumbnail, image_path) = if content_type == ContentType::Image {
-        let app_data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let mut extras = ItemExtras::default();
+    let mut thumbnail = None;
+    let mut image_path = None;
+    if content_type == ContentType::Image {
+        // Decoding is memory-hungry: the permit travels through the workers so that a
+        // cancelled capture cannot release it early.
         let permit = clip_util::resources::THUMBNAIL_SLOTS
             .acquire()
             .await
             .map_err(|e| e.to_string())?;
+        let (permit, content, analysis) = tokio::task::spawn_blocking(move || {
+            let analysis = clip_util::analyze_image(&content);
+            (permit, content, analysis)
+        })
+        .await
+        .map_err(|e| format!("Image analysis task failed: {}", e))?;
+
+        // The same picture in another container, e.g. a synced copy of a screenshot
+        if let Some(pixels) = &analysis.pixel_hash
+            && let Some(existing_id) = queries::find_and_bump_by_pixels(&db.0, pixels)
+                .await
+                .map_err(|e| e.to_string())?
+        {
+            log::info!("Duplicate image detected, bumped item {}", existing_id);
+            return Ok(Some((existing_id, false)));
+        }
+        extras.pixel_hash = analysis.pixel_hash;
+
+        let app_data = app.path().app_data_dir().map_err(|e| e.to_string())?;
         let (thumb, path) = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            clip_util::storage::prepare_image(&app_data, &content)
+            clip_util::storage::store_image(&app_data, &content, analysis.thumbnail)
         })
         .await
         .map_err(|e| format!("Image preparation task failed: {}", e))??;
-        (thumb, Some(path))
-    } else {
-        (None, None)
-    };
+        thumbnail = thumb;
+        image_path = Some(path);
+    }
 
-    // For file items, use the actual file size instead of the path string length
-    let content_size = if content_type == ContentType::File {
-        match &file_path {
-            Some(fp) => tokio::fs::metadata(fp)
-                .await
-                .map(|m| m.len() as i64)
-                .unwrap_or(payload_bytes as i64),
-            None => payload_bytes as i64,
-        }
-    } else {
-        payload_bytes as i64
-    };
+    let mut content_size = payload_bytes as i64;
+    let mut file_path = None;
+    let mut file_name = None;
+    let mut wants_thumbnail = false;
+    if let Some(files) = files {
+        content_size = files.size.unwrap_or(0) as i64;
+        file_name = Some(files.file_name());
+        file_path = files.paths.first().cloned();
+        wants_thumbnail = files.kind.has_thumbnail();
+        extras.file_kind = files.kind.as_str().into();
+        extras.file_paths = files.paths_json();
+        extras.snapshot_dir = files
+            .snapshot_dir
+            .map(|dir| dir.to_string_lossy().to_string());
+    }
 
     let new_item = NewClipboardItem {
         content_type,
-        plain_text: plain_text.unwrap_or_default(),
+        plain_text,
         rich_content,
         thumbnail,
         image_path,
         file_path,
         file_name,
-        source_app,
-        source_app_name,
+        source_app: String::new(),      // TODO: M1-8
+        source_app_name: String::new(), // TODO: M1-8
         content_size,
         content_hash: hash,
+        extras,
     };
 
     let id = clip_util::storage::insert_captured_item(&db.0, &new_item).await?;
@@ -1254,41 +1243,25 @@ pub async fn process_clipboard_change(
         new_item.content_type.as_str()
     );
 
-    // Background: generate thumbnail for image files (non-blocking)
-    if new_item.content_type == ContentType::File
-        && let Some(ref fp) = new_item.file_path
-        && is_image_file(fp)
-    {
+    // Background: draw the file now, while it is still there. Cards that get no thumbnail
+    // here ask again when they become visible.
+    if wants_thumbnail {
         let pool = db.0.clone();
-        let id_clone = id.clone();
-        let fp_clone = fp.clone();
-        let app_clone = app.clone();
-        let max_bytes = max_size_mb.min(100).saturating_mul(1024 * 1024) as u64;
-        // Admission happens before task creation and file reading.
-        let Some(task) = clip_util::resources::try_file_thumbnail(fp_clone.into(), max_bytes)
-        else {
-            log::debug!("Skipping file thumbnail: image workers busy");
-            return Ok(Some(id));
-        };
+        let id = id.clone();
+        let app = app.clone();
         tauri::async_runtime::spawn(async move {
-            let thumb = match task.await {
-                Ok(Ok(t)) => t,
-                error => {
-                    log::warn!("File thumbnail unavailable: {:?}", error);
-                    return;
+            match file_cmd::ensure_thumbnail(&pool, &id).await {
+                // Notify frontend to refresh with the new thumbnail
+                Ok(Some(_)) => {
+                    let _ = app.emit("clipboard-changed", serde_json::json!({ "id": id }));
                 }
-            };
-            if let Err(e) = queries::update_thumbnail(&pool, &id_clone, &thumb).await {
-                log::warn!("Failed to update thumbnail: {}", e);
-                return;
+                Ok(None) => {}
+                Err(e) => log::warn!("Failed to update thumbnail: {}", e),
             }
-            // Notify frontend to refresh with the new thumbnail
-            let _ = app_clone.emit("clipboard-changed", serde_json::json!({ "id": id_clone }));
-            log::info!("Thumbnail generated for file item: {}", id_clone);
         });
     }
 
-    Ok(Some(id))
+    Ok(Some((id, true)))
 }
 
 /// Whether the OS appearance is light, for the "system" theme. macOS reads the
@@ -1468,7 +1441,7 @@ pub async fn open_url(url: String) -> Result<(), String> {
     Ok(())
 }
 
-/// Get the total storage size used by the app (database + images), in bytes.
+/// Get the total storage size used by the app (database, images and file copies), in bytes.
 #[tauri::command]
 pub async fn get_storage_size(app: AppHandle) -> Result<u64, String> {
     let app_data = app.path().app_data_dir().map_err(|e| e.to_string())?;
@@ -1482,25 +1455,23 @@ pub async fn get_storage_size(app: AppHandle) -> Result<u64, String> {
             }
         }
 
-        // Images directory (recursive)
-        let images_dir = app_data.join("images");
-        if images_dir.exists() {
-            fn dir_size(path: &std::path::Path) -> u64 {
-                let mut size = 0;
-                if let Ok(entries) = std::fs::read_dir(path) {
-                    for entry in entries.flatten() {
-                        if let Ok(ft) = entry.file_type() {
-                            if ft.is_file() {
-                                size += entry.metadata().map(|m| m.len()).unwrap_or(0);
-                            } else if ft.is_dir() {
-                                size += dir_size(&entry.path());
-                            }
+        fn dir_size(path: &std::path::Path) -> u64 {
+            let mut size = 0;
+            if let Ok(entries) = std::fs::read_dir(path) {
+                for entry in entries.flatten() {
+                    if let Ok(ft) = entry.file_type() {
+                        if ft.is_file() {
+                            size += entry.metadata().map(|m| m.len()).unwrap_or(0);
+                        } else if ft.is_dir() {
+                            size += dir_size(&entry.path());
                         }
                     }
                 }
-                size
             }
-            total += dir_size(&images_dir);
+            size
+        }
+        for dir in ["images", clip_util::files::SNAPSHOT_ROOT] {
+            total += dir_size(&app_data.join(dir));
         }
 
         total
@@ -1534,5 +1505,33 @@ mod note_title_tests {
         assert!(normalize_note_title("first\nsecond").is_err());
         assert!(normalize_note_title("first\u{2028}second").is_err());
         assert!(normalize_note_title("first\0second").is_err());
+    }
+}
+
+#[cfg(test)]
+mod preview_size_tests {
+    use super::*;
+
+    #[test]
+    fn table_preview_is_tall_enough_for_every_row() {
+        let detail: ItemDetail = serde_json::from_value(serde_json::json!({
+            "id": "1",
+            "note_title": "",
+            "content_type": "file",
+            "plain_text": "",
+            "content_size": 0,
+            "revision": 0,
+            "file": {
+                "mode": "table",
+                "kind": "text",
+                "missing": false,
+                "text": { "content": "a,b\n".repeat(9), "truncated": false, "encoding": "UTF-8" },
+            },
+        }))
+        .unwrap();
+
+        // 9 rows of 33, the card's padding (56) and the window's own chrome (36).
+        let (_, height) = calculate_preview_size(&detail, 1600.0, 900.0);
+        assert_eq!(height, 389.0);
     }
 }

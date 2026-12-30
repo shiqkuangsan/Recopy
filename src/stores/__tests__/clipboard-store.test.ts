@@ -928,6 +928,17 @@ describe("useClipboardStore", () => {
       mockedInvoke.mockResolvedValueOnce(null);
       await useClipboardStore.getState().applyChange("img");
       expect(ids()).toEqual([]);
+
+      // Image files belong to the image filter as well, other files do not.
+      for (const [id, file_kind] of [
+        ["photo", "image"],
+        ["report", "pdf"],
+      ] as const) {
+        const file = mockItem({ id, content_type: "file", file_kind });
+        mockedInvoke.mockResolvedValueOnce(file);
+        await useClipboardStore.getState().applyChange(id);
+      }
+      expect(ids()).toEqual(["photo"]);
     });
 
     it("keeps the loaded page bounded and leaves unloaded pages alone", async () => {

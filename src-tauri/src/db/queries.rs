@@ -3,6 +3,21 @@ use uuid::Uuid;
 
 use super::models::{ClipboardItem, NewClipboardItem};
 
+/// Columns of a list entry (ClipboardItem): bounded text previews, no thumbnail blob.
+macro_rules! item_columns {
+    () => {
+        "id, content_type, CASE WHEN content_type IN ('plain_text', 'rich_text', 'file') THEN substr(plain_text, 1, 1024) ELSE plain_text END AS plain_text, image_path, file_path, file_name, source_app, source_app_name, content_size, content_hash, is_favorited, created_at, updated_at, note_title, file_kind, CASE WHEN file_paths IS NULL THEN 1 ELSE json_array_length(file_paths) END AS file_count"
+    };
+}
+
+/// The image filter lists clipboard images and image files alike. Spelled exactly like
+/// the partial index in migration 010, which the planner matches by expression.
+macro_rules! image_condition {
+    () => {
+        "(content_type = 'image' OR (content_type = 'file' AND file_kind = 'image'))"
+    };
+}
+
 /// Insert a new clipboard item (transactional).
 pub async fn insert_item(
     pool: &SqlitePool,
@@ -13,8 +28,8 @@ pub async fn insert_item(
     let mut tx = pool.begin().await?;
 
     sqlx::query(
-        "INSERT INTO clipboard_items (id, content_type, plain_text, rich_content, image_path, file_path, file_name, source_app, source_app_name, content_size, content_hash)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO clipboard_items (id, content_type, plain_text, rich_content, image_path, file_path, file_name, source_app, source_app_name, content_size, content_hash, file_kind, file_paths, snapshot_dir, pixel_hash)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(item.content_type.as_str())
@@ -27,6 +42,10 @@ pub async fn insert_item(
     .bind(&item.source_app_name)
     .bind(item.content_size)
     .bind(&item.content_hash)
+    .bind(&item.extras.file_kind)
+    .bind(&item.extras.file_paths)
+    .bind(&item.extras.snapshot_dir)
+    .bind(&item.extras.pixel_hash)
     .execute(&mut *tx)
     .await?;
 
@@ -57,6 +76,45 @@ pub async fn find_and_bump_by_hash(
     .await?;
 
     Ok(row.map(|(id,)| id))
+}
+
+/// Items with this content that keep copies of their files, and where.
+pub async fn get_snapshots_by_hash(
+    pool: &SqlitePool,
+    hash: &str,
+) -> Result<Vec<(String, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, snapshot_dir FROM clipboard_items
+         WHERE content_hash = ? AND snapshot_dir IS NOT NULL",
+    )
+    .bind(hash)
+    .fetch_all(pool)
+    .await
+}
+
+/// A referenced file may have been edited since it was first copied.
+pub async fn update_file_facts(
+    pool: &SqlitePool,
+    id: &str,
+    kind: &str,
+    size: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE clipboard_items SET file_kind = ?, content_size = ? WHERE id = ?")
+        .bind(kind)
+        .bind(size)
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Give an item an identity nothing else can have, so that no new copy is merged into it.
+pub async fn release_hash(pool: &SqlitePool, id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE clipboard_items SET content_hash = content_hash || ':' || id WHERE id = ?")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 /// Reuse an exact legacy record without rewriting its hash, favorites, or metadata.
@@ -91,47 +149,27 @@ pub async fn get_items(
     limit: i64,
     offset: i64,
 ) -> Result<Vec<ClipboardItem>, sqlx::Error> {
-    let items = if let Some(ct) = content_type {
-        sqlx::query_as::<_, (String, String, String, Option<String>, Option<String>, Option<String>, String, String, i64, String, bool, String, String, String)>(
-            "SELECT id, content_type, CASE WHEN content_type IN ('plain_text', 'rich_text') THEN substr(plain_text, 1, 1024) ELSE plain_text END AS plain_text, image_path, file_path, file_name, source_app, source_app_name, content_size, content_hash, is_favorited, created_at, updated_at, note_title
-             FROM clipboard_items WHERE content_type = ? ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?",
-        )
-        .bind(ct)
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(pool)
-        .await?
-    } else {
-        sqlx::query_as::<_, (String, String, String, Option<String>, Option<String>, Option<String>, String, String, i64, String, bool, String, String, String)>(
-            "SELECT id, content_type, CASE WHEN content_type IN ('plain_text', 'rich_text') THEN substr(plain_text, 1, 1024) ELSE plain_text END AS plain_text, image_path, file_path, file_name, source_app, source_app_name, content_size, content_hash, is_favorited, created_at, updated_at, note_title
-             FROM clipboard_items ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?",
-        )
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(pool)
-        .await?
+    let query = match content_type {
+        None => sqlx::query_as(concat!(
+            "SELECT ",
+            item_columns!(),
+            " FROM clipboard_items ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?"
+        )),
+        Some("image") => sqlx::query_as(concat!(
+            "SELECT ",
+            item_columns!(),
+            " FROM clipboard_items WHERE ",
+            image_condition!(),
+            " ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?"
+        )),
+        Some(ct) => sqlx::query_as(concat!(
+            "SELECT ",
+            item_columns!(),
+            " FROM clipboard_items WHERE content_type = ? ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?"
+        ))
+        .bind(ct),
     };
-
-    Ok(items
-        .into_iter()
-        .map(|r| ClipboardItem {
-            id: r.0,
-            content_type: r.1,
-            plain_text: r.2,
-            thumbnail: None,
-            image_path: r.3,
-            file_path: r.4,
-            file_name: r.5,
-            source_app: r.6,
-            source_app_name: r.7,
-            content_size: r.8,
-            content_hash: r.9,
-            is_favorited: r.10,
-            created_at: r.11,
-            updated_at: r.12,
-            note_title: r.13,
-        })
-        .collect())
+    query.bind(limit).bind(offset).fetch_all(pool).await
 }
 
 /// One row in the same shape as get_items, so the panel can merge a single change
@@ -140,30 +178,14 @@ pub async fn get_list_item(
     pool: &SqlitePool,
     id: &str,
 ) -> Result<Option<ClipboardItem>, sqlx::Error> {
-    let row = sqlx::query_as::<_, (String, String, String, Option<String>, Option<String>, Option<String>, String, String, i64, String, bool, String, String, String)>(
-        "SELECT id, content_type, CASE WHEN content_type IN ('plain_text', 'rich_text') THEN substr(plain_text, 1, 1024) ELSE plain_text END AS plain_text, image_path, file_path, file_name, source_app, source_app_name, content_size, content_hash, is_favorited, created_at, updated_at, note_title
-         FROM clipboard_items WHERE id = ?",
-    )
+    sqlx::query_as(concat!(
+        "SELECT ",
+        item_columns!(),
+        " FROM clipboard_items WHERE id = ?"
+    ))
     .bind(id)
     .fetch_optional(pool)
-    .await?;
-    Ok(row.map(|r| ClipboardItem {
-        id: r.0,
-        content_type: r.1,
-        plain_text: r.2,
-        thumbnail: None,
-        image_path: r.3,
-        file_path: r.4,
-        file_name: r.5,
-        source_app: r.6,
-        source_app_name: r.7,
-        content_size: r.8,
-        content_hash: r.9,
-        is_favorited: r.10,
-        created_at: r.11,
-        updated_at: r.12,
-        note_title: r.13,
-    }))
+    .await
 }
 
 /// Get a single clipboard item by id.
@@ -230,29 +252,95 @@ pub async fn get_item_detail(
     }))
 }
 
-/// Return the image_path of a single item (None if not an image or not found).
-pub async fn get_image_path_by_id(
-    pool: &SqlitePool,
-    id: &str,
-) -> Result<Option<String>, sqlx::Error> {
-    let row: Option<(Option<String>,)> =
-        sqlx::query_as("SELECT image_path FROM clipboard_items WHERE id = ?")
-            .bind(id)
-            .fetch_optional(pool)
-            .await?;
-
-    Ok(row.and_then(|(p,)| p))
+/// Where the files of one item are.
+#[derive(Debug, Clone, Default, sqlx::FromRow)]
+pub struct FileLocation {
+    pub content_type: String,
+    pub image_path: Option<String>,
+    pub file_path: Option<String>,
+    pub file_name: String,
+    pub file_kind: String,
+    pub file_paths: Option<String>,
+    pub snapshot_dir: Option<String>,
 }
 
-/// Return all non-null image_paths for non-favorited items (used before clear_history).
-pub async fn get_non_favorited_image_paths(pool: &SqlitePool) -> Result<Vec<String>, sqlx::Error> {
-    let rows: Vec<(String,)> = sqlx::query_as(
-        "SELECT image_path FROM clipboard_items WHERE is_favorited = 0 AND image_path IS NOT NULL",
+pub async fn get_file_location(
+    pool: &SqlitePool,
+    id: &str,
+) -> Result<Option<FileLocation>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT content_type, image_path, file_path, file_name, file_kind, file_paths, snapshot_dir
+         FROM clipboard_items WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Refresh the item showing exactly these pixels, if there is one.
+pub async fn find_and_bump_by_pixels(
+    pool: &SqlitePool,
+    pixel_hash: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "UPDATE clipboard_items SET updated_at = datetime('now')
+         WHERE id = (SELECT id FROM clipboard_items
+           WHERE pixel_hash = ? AND content_type = 'image' AND image_path IS NOT NULL
+           ORDER BY updated_at DESC, id DESC LIMIT 1) RETURNING id",
+    )
+    .bind(pixel_hash)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Fill in `file_kind` for rows written before it existed. Goes by name alone: most of
+/// their files are gone, and touching the rest could wake a network volume.
+pub async fn backfill_file_kinds(
+    pool: &SqlitePool,
+    classify: impl Fn(&str) -> &'static str,
+) -> Result<usize, sqlx::Error> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, COALESCE(NULLIF(file_name, ''), file_path, '') FROM clipboard_items
+         WHERE content_type = 'file' AND file_kind = ''",
     )
     .fetch_all(pool)
     .await?;
+    let mut tx = pool.begin().await?;
+    for (id, name) in &rows {
+        sqlx::query("UPDATE clipboard_items SET file_kind = ? WHERE id = ?")
+            .bind(classify(name))
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(rows.len())
+}
 
-    Ok(rows.into_iter().map(|(p,)| p).collect())
+/// Files and directories on disk that belong to one item and go away with it.
+pub async fn get_owned_paths_by_id(
+    pool: &SqlitePool,
+    id: &str,
+) -> Result<Vec<String>, sqlx::Error> {
+    let row: Option<(Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT image_path, snapshot_dir FROM clipboard_items WHERE id = ?")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row
+        .map(|(image, snapshot)| image.into_iter().chain(snapshot).collect())
+        .unwrap_or_default())
+}
+
+/// Owned paths of all non-favorited items (used before clear_history).
+pub async fn get_non_favorited_owned_paths(pool: &SqlitePool) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT image_path FROM clipboard_items WHERE is_favorited = 0 AND image_path IS NOT NULL
+         UNION ALL
+         SELECT snapshot_dir FROM clipboard_items WHERE is_favorited = 0 AND snapshot_dir IS NOT NULL",
+    )
+    .fetch_all(pool)
+    .await
 }
 
 /// Selects the count-policy overflow rows by id: an `id NOT IN (newest N)` filter
@@ -266,45 +354,63 @@ pub(crate) const RETENTION_COUNT_IMAGE_PATHS_SQL: &str = "SELECT image_path FROM
        )
        AND image_path IS NOT NULL";
 
-/// Return image_paths for items that would be removed by the given retention policy.
-pub async fn get_retention_overflow_image_paths(
+const RETENTION_COUNT_SNAPSHOTS_SQL: &str = "SELECT snapshot_dir FROM clipboard_items
+     WHERE id IN (
+           SELECT id FROM clipboard_items
+           WHERE is_favorited = 0
+           ORDER BY updated_at DESC, id DESC
+           LIMIT -1 OFFSET ?
+       )
+       AND snapshot_dir IS NOT NULL";
+
+/// Owned paths of the items that the given retention policy would remove.
+pub async fn get_retention_overflow_owned_paths(
     pool: &SqlitePool,
     policy: &str,
     days: i64,
     count: i64,
 ) -> Result<Vec<String>, sqlx::Error> {
-    let rows: Vec<(String,)> = match policy {
-        "days" if days > 0 => {
-            sqlx::query_as(
+    // Images and snapshots are separate queries so that each keeps its covering index.
+    let (sql, bind) = match policy {
+        "days" if days > 0 => (
+            [
                 "SELECT image_path FROM clipboard_items
                  WHERE is_favorited = 0
                    AND created_at < datetime('now', ? || ' days')
                    AND image_path IS NOT NULL",
-            )
-            .bind(format!("-{}", days))
-            .fetch_all(pool)
-            .await?
-        }
-        "count" if count > 0 => {
-            sqlx::query_as(RETENTION_COUNT_IMAGE_PATHS_SQL)
-                .bind(count)
-                .fetch_all(pool)
-                .await?
-        }
-        _ => vec![],
+                "SELECT snapshot_dir FROM clipboard_items
+                 WHERE is_favorited = 0
+                   AND created_at < datetime('now', ? || ' days')
+                   AND snapshot_dir IS NOT NULL",
+            ],
+            -days,
+        ),
+        "count" if count > 0 => (
+            [
+                RETENTION_COUNT_IMAGE_PATHS_SQL,
+                RETENTION_COUNT_SNAPSHOTS_SQL,
+            ],
+            count,
+        ),
+        _ => return Ok(vec![]),
     };
-
-    Ok(rows.into_iter().map(|(p,)| p).collect())
+    let mut paths = Vec::new();
+    for sql in sql {
+        let rows: Vec<String> = sqlx::query_scalar(sql).bind(bind).fetch_all(pool).await?;
+        paths.extend(rows);
+    }
+    Ok(paths)
 }
 
-/// Return all non-null image_paths currently referenced in the database.
-pub async fn get_all_image_paths(pool: &SqlitePool) -> Result<Vec<String>, sqlx::Error> {
-    let rows: Vec<(String,)> =
-        sqlx::query_as("SELECT image_path FROM clipboard_items WHERE image_path IS NOT NULL")
-            .fetch_all(pool)
-            .await?;
-
-    Ok(rows.into_iter().map(|(p,)| p).collect())
+/// Every owned path currently referenced in the database.
+pub async fn get_all_owned_paths(pool: &SqlitePool) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT image_path FROM clipboard_items WHERE image_path IS NOT NULL
+         UNION ALL
+         SELECT snapshot_dir FROM clipboard_items WHERE snapshot_dir IS NOT NULL",
+    )
+    .fetch_all(pool)
+    .await
 }
 
 /// Delete a clipboard item (transactional).
@@ -382,10 +488,11 @@ async fn search_items_like(
         binds.push(pattern);
     }
 
-    let mut q = QueryBuilder::<Sqlite>::new(
-        "SELECT id, content_type, CASE WHEN content_type IN ('plain_text', 'rich_text') THEN substr(plain_text, 1, 1024) ELSE plain_text END AS plain_text, image_path, file_path, file_name, source_app, source_app_name, content_size, content_hash, is_favorited, created_at, updated_at, note_title
-         FROM clipboard_items WHERE ",
-    );
+    let mut q = QueryBuilder::<Sqlite>::new(concat!(
+        "SELECT ",
+        item_columns!(),
+        " FROM clipboard_items WHERE "
+    ));
 
     // Each token can match either user metadata or the original searchable fields.
     for (index, pattern) in binds.iter().enumerate() {
@@ -402,8 +509,14 @@ async fn search_items_like(
             .push_bind(pattern)
             .push(" ESCAPE '\\')");
     }
-    if let Some(ct) = content_type {
-        q.push(" AND content_type = ").push_bind(ct);
+    match content_type {
+        Some("image") => {
+            q.push(concat!(" AND ", image_condition!()));
+        }
+        Some(ct) => {
+            q.push(" AND content_type = ").push_bind(ct);
+        }
+        None => {}
     }
     if favorites_only {
         q.push(" AND is_favorited = 1");
@@ -428,46 +541,7 @@ async fn search_items_like(
         .push(" ESCAPE '\\') THEN 1 ELSE 2 END, updated_at DESC, id DESC LIMIT ")
         .push_bind(limit);
 
-    let items = q
-        .build_query_as::<(
-            String,
-            String,
-            String,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            String,
-            String,
-            i64,
-            String,
-            bool,
-            String,
-            String,
-            String,
-        )>()
-        .fetch_all(pool)
-        .await?;
-
-    Ok(items
-        .into_iter()
-        .map(|r| ClipboardItem {
-            id: r.0,
-            content_type: r.1,
-            plain_text: r.2,
-            thumbnail: None,
-            image_path: r.3,
-            file_path: r.4,
-            file_name: r.5,
-            source_app: r.6,
-            source_app_name: r.7,
-            content_size: r.8,
-            content_hash: r.9,
-            is_favorited: r.10,
-            created_at: r.11,
-            updated_at: r.12,
-            note_title: r.13,
-        })
-        .collect())
+    q.build_query_as().fetch_all(pool).await
 }
 
 /// Get the thumbnail blob for a single item. Rows written by an older build keep
@@ -482,6 +556,17 @@ pub async fn get_thumbnail(pool: &SqlitePool, id: &str) -> Result<Option<Vec<u8>
     .fetch_one(pool)
     .await?;
     Ok(row.0)
+}
+
+/// Whether a thumbnail is stored, without reading it.
+pub async fn has_thumbnail(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM item_thumbnails WHERE item_id = ?1)
+             OR EXISTS(SELECT 1 FROM clipboard_items WHERE id = ?1 AND thumbnail IS NOT NULL)",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
 }
 
 /// Store the thumbnail of an existing clipboard item; a deleted item is a no-op.
@@ -579,8 +664,8 @@ pub async fn compact_if_fragmented(
 /// Pull the pages a search scans back into the OS cache. Called when the panel opens,
 /// so a disk read after hours of idling happens before the user finishes typing.
 pub async fn prewarm_search(pool: &SqlitePool) -> Result<(), sqlx::Error> {
-    // note_title is the last column: reaching it reads each whole row.
-    sqlx::query("SELECT count(*) FROM clipboard_items WHERE note_title = char(1)")
+    // pixel_hash is the last column: reaching it reads each whole row.
+    sqlx::query("SELECT count(*) FROM clipboard_items WHERE +pixel_hash = char(1)")
         .execute(pool)
         .await?;
     Ok(())
@@ -596,86 +681,28 @@ pub async fn get_favorited_items(
     content_type: Option<&str>,
     limit: i64,
     offset: i64,
-) -> Result<Vec<super::models::ClipboardItem>, sqlx::Error> {
-    let sql = if content_type.is_some() {
-        "SELECT id, content_type, CASE WHEN content_type IN ('plain_text', 'rich_text') THEN substr(plain_text, 1, 1024) ELSE plain_text END AS plain_text, image_path, file_path, file_name, source_app, source_app_name, content_size, content_hash, is_favorited, created_at, updated_at, note_title
-         FROM clipboard_items WHERE is_favorited = 1 AND content_type = ? ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?"
-    } else {
-        "SELECT id, content_type, CASE WHEN content_type IN ('plain_text', 'rich_text') THEN substr(plain_text, 1, 1024) ELSE plain_text END AS plain_text, image_path, file_path, file_name, source_app, source_app_name, content_size, content_hash, is_favorited, created_at, updated_at, note_title
-         FROM clipboard_items WHERE is_favorited = 1 ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?"
+) -> Result<Vec<ClipboardItem>, sqlx::Error> {
+    let query = match content_type {
+        None => sqlx::query_as(concat!(
+            "SELECT ",
+            item_columns!(),
+            " FROM clipboard_items WHERE is_favorited = 1 ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?"
+        )),
+        Some("image") => sqlx::query_as(concat!(
+            "SELECT ",
+            item_columns!(),
+            " FROM clipboard_items WHERE is_favorited = 1 AND ",
+            image_condition!(),
+            " ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?"
+        )),
+        Some(ct) => sqlx::query_as(concat!(
+            "SELECT ",
+            item_columns!(),
+            " FROM clipboard_items WHERE is_favorited = 1 AND content_type = ? ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?"
+        ))
+        .bind(ct),
     };
-
-    let items = if let Some(ct) = content_type {
-        sqlx::query_as::<
-            _,
-            (
-                String,
-                String,
-                String,
-                Option<String>,
-                Option<String>,
-                Option<String>,
-                String,
-                String,
-                i64,
-                String,
-                bool,
-                String,
-                String,
-                String,
-            ),
-        >(sql)
-        .bind(ct)
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(pool)
-        .await?
-    } else {
-        sqlx::query_as::<
-            _,
-            (
-                String,
-                String,
-                String,
-                Option<String>,
-                Option<String>,
-                Option<String>,
-                String,
-                String,
-                i64,
-                String,
-                bool,
-                String,
-                String,
-                String,
-            ),
-        >(sql)
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(pool)
-        .await?
-    };
-
-    Ok(items
-        .into_iter()
-        .map(|r| super::models::ClipboardItem {
-            id: r.0,
-            content_type: r.1,
-            plain_text: r.2,
-            thumbnail: None,
-            image_path: r.3,
-            file_path: r.4,
-            file_name: r.5,
-            source_app: r.6,
-            source_app_name: r.7,
-            content_size: r.8,
-            content_hash: r.9,
-            is_favorited: r.10,
-            created_at: r.11,
-            updated_at: r.12,
-            note_title: r.13,
-        })
-        .collect())
+    query.bind(limit).bind(offset).fetch_all(pool).await
 }
 
 /// Update only user metadata; clipboard content, hashes and recency stay unchanged.
@@ -829,6 +856,7 @@ mod tests {
             source_app_name: String::new(),
             content_size: full_text.len() as i64,
             content_hash: "large-text".into(),
+            extras: Default::default(),
         };
         let id = insert_item(&pool, &item).await.unwrap();
         sqlx::query("UPDATE clipboard_items SET is_favorited = 1 WHERE id = ?")
@@ -888,6 +916,7 @@ mod tests {
             source_app_name: "TestApp".into(),
             content_size: 15,
             content_hash: "hash-test-1".into(),
+            extras: Default::default(),
         };
 
         let id = insert_item(&pool, &item).await.unwrap();
@@ -915,6 +944,7 @@ mod tests {
             source_app_name: "".into(),
             content_size: 17,
             content_hash: "same-hash".into(),
+            extras: Default::default(),
         };
 
         let id1 = insert_item(&pool, &item).await.unwrap();
@@ -940,6 +970,7 @@ mod tests {
             source_app_name: "".into(),
             content_size: 9,
             content_hash: "bump-hash".into(),
+            extras: Default::default(),
         };
 
         let id = insert_item(&pool, &item).await.unwrap();
@@ -992,6 +1023,7 @@ mod tests {
             source_app_name: "".into(),
             content_size: 13,
             content_hash: "delete-hash".into(),
+            extras: Default::default(),
         };
 
         let id = insert_item(&pool, &item).await.unwrap();
@@ -1025,6 +1057,7 @@ mod tests {
                 source_app_name: "".into(),
                 content_size: text.len() as i64,
                 content_hash: format!("hash-{}", i),
+                extras: Default::default(),
             };
             insert_item(&pool, &item).await.unwrap();
         }
@@ -1069,6 +1102,7 @@ mod tests {
             source_app_name: "".into(),
             content_size: 12,
             content_hash: "text-hash".into(),
+            extras: Default::default(),
         };
 
         let image_item = NewClipboardItem {
@@ -1083,6 +1117,7 @@ mod tests {
             source_app_name: "".into(),
             content_size: 1024,
             content_hash: "image-hash".into(),
+            extras: Default::default(),
         };
 
         insert_item(&pool, &text_item).await.unwrap();
@@ -1116,6 +1151,7 @@ mod tests {
             source_app_name: "".into(),
             content_size: 11,
             content_hash: "fav-hash".into(),
+            extras: Default::default(),
         };
         let id = insert_item(&pool, &item).await.unwrap();
 
@@ -1185,6 +1221,7 @@ mod tests {
                 source_app_name: "".into(),
                 content_size: 6,
                 content_hash: format!("clear-hash-{}", i),
+                extras: Default::default(),
             };
             insert_item(&pool, &item).await.unwrap();
         }
@@ -1225,6 +1262,7 @@ mod tests {
                 source_app_name: "".into(),
                 content_size: 16,
                 content_hash: format!("ret-hash-{}", i),
+                extras: Default::default(),
             };
             insert_item(&pool, &item).await.unwrap();
         }
@@ -1261,6 +1299,7 @@ mod tests {
                 source_app_name: "".into(),
                 content_size: 1024,
                 content_hash: format!("count-image-hash-{}", i),
+                extras: Default::default(),
             };
             let id = insert_item(&pool, &item).await.unwrap();
             sqlx::query("UPDATE clipboard_items SET updated_at = ?, is_favorited = ? WHERE id = ?")
@@ -1272,7 +1311,7 @@ mod tests {
                 .unwrap();
         }
 
-        let paths = get_retention_overflow_image_paths(&pool, "count", 0, 1)
+        let paths = get_retention_overflow_owned_paths(&pool, "count", 0, 1)
             .await
             .unwrap();
         assert_eq!(paths, vec!["/tmp/old.png".to_string()]);
@@ -1306,6 +1345,7 @@ mod tests {
             source_app_name: "".into(),
             content_size: 7,
             content_hash: "noop-hash".into(),
+            extras: Default::default(),
         };
         insert_item(&pool, &item).await.unwrap();
 
@@ -1336,6 +1376,7 @@ mod tests {
                 source_app_name: "".into(),
                 content_size: 10,
                 content_hash: format!("days-hash-{}", i),
+                extras: Default::default(),
             };
             insert_item(&pool, &item).await.unwrap();
         }
@@ -1359,6 +1400,7 @@ mod tests {
             source_app_name: "".into(),
             content_size: 11,
             content_hash: "days-hash-recent".into(),
+            extras: Default::default(),
         };
         insert_item(&pool, &recent).await.unwrap();
 
@@ -1388,6 +1430,7 @@ mod tests {
             source_app_name: "".into(),
             content_size: 12,
             content_hash: "empty-q-hash".into(),
+            extras: Default::default(),
         };
         insert_item(&pool, &item).await.unwrap();
 
@@ -1416,6 +1459,7 @@ mod tests {
             source_app_name: "".into(),
             content_size: 19,
             content_hash: "special-hash".into(),
+            extras: Default::default(),
         };
         insert_item(&pool, &item).await.unwrap();
 
@@ -1453,6 +1497,7 @@ mod tests {
             source_app_name: "".into(),
             content_size: 16,
             content_hash: "single-char-hash".into(),
+            extras: Default::default(),
         };
         insert_item(&pool, &item).await.unwrap();
 
@@ -1487,6 +1532,7 @@ mod tests {
             source_app_name: "".into(),
             content_size: 19,
             content_hash: "fuzzy-search-hash".into(),
+            extras: Default::default(),
         };
         insert_item(&pool, &item).await.unwrap();
 
@@ -1526,6 +1572,7 @@ mod tests {
                 source_app_name: "".into(),
                 content_size: text.len() as i64,
                 content_hash: format!("ranked-fuzzy-search-hash-{}", i),
+                extras: Default::default(),
             };
             insert_item(&pool, &item).await.unwrap();
         }
@@ -1561,6 +1608,7 @@ mod tests {
             source_app_name: "TestEditor".into(),
             content_size: rich_html.len() as i64,
             content_hash: "rich-hash".into(),
+            extras: Default::default(),
         };
 
         let id = insert_item(&pool, &item).await.unwrap();
@@ -1588,6 +1636,7 @@ mod tests {
             source_app_name: "".into(),
             content_size: cjk_html.len() as i64,
             content_hash: "cjk-rich-hash".into(),
+            extras: Default::default(),
         };
 
         let cjk_id = insert_item(&pool, &cjk_item).await.unwrap();

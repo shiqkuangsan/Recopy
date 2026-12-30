@@ -52,7 +52,12 @@
     "favorite": "收藏",
     "unfavorite": "取消收藏",
     "delete": "删除",
-    "openInBrowser": "在浏览器中打开"
+    "openInBrowser": "在浏览器中打开",
+    "open": "打开",
+    "revealFinder": "在访达中显示",
+    "revealExplorer": "在文件资源管理器中显示",
+    "copyPath": "复制路径",
+    "pasteThumbnail": "粘贴缩略图"
   },
   "card": {
     "text": "文本",
@@ -61,7 +66,10 @@
     "file": "文件",
     "link": "链接",
     "unknownFile": "未知文件",
-    "clipboardImage": "剪贴板图片"
+    "clipboardImage": "剪贴板图片",
+    "fileCount": "{{count}} 个文件",
+    "sourceMissing": "源文件已丢失",
+    "partlyMissing": "{{missing}} 个文件已丢失"
   },
   "settings": {
     "title": "设置",
@@ -148,7 +156,7 @@
       "maxItems": "最大条数",
       "maxItemsDesc": "最多保留的条目数量",
       "maxSize": "单条大小上限",
-      "maxSizeDesc": "每条剪贴板内容的最大大小 (MB)",
+      "maxSizeDesc": "Recopy 自己保存的内容（文本、图片、临时文件副本）的单条上限 (MB)。普通文件只记录位置，不受此限制",
       "clear": "清空历史",
       "clearDesc": "删除所有非收藏的条目",
       "confirmClear": "确认清空",
@@ -218,5 +226,32 @@
     "thisWeek": "本周",
     "thisMonth": "本月",
     "earlier": "更早以前"
+  },
+  "fileKind": {
+    "image": "图片文件",
+    "video": "视频",
+    "audio": "音频",
+    "pdf": "PDF",
+    "document": "文档",
+    "archive": "压缩包",
+    "text": "文本文件",
+    "folder": "文件夹",
+    "app": "应用",
+    "other": "文件"
+  },
+  "toast": {
+    "sourceMissing": "源文件已丢失，无法使用",
+    "pasteFailed": "粘贴失败",
+    "copyFailed": "复制失败",
+    "openFailed": "无法打开"
+  },
+  "preview": {
+    "loading": "加载中...",
+    "imageUnavailable": "图片不可用",
+    "truncated": "只显示开头部分",
+    "moreEntries": "还有 {{count}} 项",
+    "moreUnknown": "还有更多未列出",
+    "emptyFolder": "空文件夹",
+    "items": "{{count}} 项"
   }
 }

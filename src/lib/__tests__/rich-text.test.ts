@@ -57,4 +57,13 @@ describe("sanitizeRichTextHtml", () => {
     expect(html).not.toContain("script");
     expect(html).toContain("color:#000");
   });
+
+  it("filters styles without touching text that looks like one", () => {
+    const attack = '<p>style="</p><img alt="<img src=x onerror=alert(1)>">';
+    const page = document.createElement("div");
+    page.innerHTML = sanitizeRichTextHtml(attack, "light");
+    expect(page.querySelectorAll("img")).toHaveLength(1);
+    expect(page.querySelector("p")?.textContent).toBe('style="');
+    expect(page.querySelector("img")?.alt).toBe("<img src=x onerror=alert(1)>");
+  });
 });

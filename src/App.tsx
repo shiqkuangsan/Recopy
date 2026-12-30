@@ -9,6 +9,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { Button } from "./components/ui/button";
 import { CopyHudView } from "./components/CopyHud";
 import { NoteEditor } from "./components/NoteEditor";
+import { Toast } from "./components/Toast";
 import { SearchBar } from "./components/SearchBar";
 import { TypeFilter } from "./components/TypeFilter";
 import { ViewTabs } from "./components/ViewTabs";
@@ -19,6 +20,7 @@ import { useClipboardStore } from "./stores/clipboard-store";
 import { useSettingsStore, type ShowEventPayload } from "./stores/settings-store";
 import { useUpdateStore } from "./stores/update-store";
 import { useKeyboardNav } from "./hooks/useKeyboardNav";
+import { forgetThumbnails } from "./hooks/useThumbnail";
 import { getMainPanelClassName, getMainWindowShellClassName } from "./lib/panel-style";
 
 // Expose update store to devtools console for UI testing
@@ -78,12 +80,16 @@ function MainApp() {
   // Listen for clipboard change events from Rust backend. A single item is merged even
   // while the panel is hidden, so the next open has nothing left to load.
   useEffect(() => {
-    const unlisten = listen<{ id?: string }>("clipboard-changed", async (event) => {
-      const reload = () => (panelVisibleRef.current ? refreshOnChange() : markDirty());
-      const id = event.payload?.id;
-      if (id) await applyChange(id, reload);
-      else await reload();
-    });
+    const unlisten = listen<{ id?: string; redrawn?: boolean }>(
+      "clipboard-changed",
+      async (event) => {
+        const reload = () => (panelVisibleRef.current ? refreshOnChange() : markDirty());
+        const id = event.payload?.id;
+        if (id && event.payload.redrawn) forgetThumbnails(id);
+        if (id) await applyChange(id, reload);
+        else await reload();
+      },
+    );
     return () => {
       unlisten.then((fn) => fn());
     };
@@ -231,6 +237,7 @@ function MainApp() {
           <ClipboardList />
         </div>
       </div>
+      <Toast />
       <NoteEditor />
     </div>
   );

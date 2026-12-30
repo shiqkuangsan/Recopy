@@ -8,14 +8,14 @@ import time
 
 root = pathlib.Path(__file__).resolve().parents[1]
 source = (root / "src-tauri/src/db/queries.rs").read_text()
-query = next(
-    sql for sql in re.findall(r'"(SELECT id, content_type, CASE[^\"]+)"', source)
-    if "FROM clipboard_items ORDER BY" in sql
-)
+columns = re.search(r'macro_rules! item_columns \{.*?"([^"]+)"', source, re.S).group(1)
+order = re.search(r'item_columns!\(\),\s*"( FROM clipboard_items ORDER BY[^"]+)"', source).group(1)
+query = f"SELECT {columns}{order}"
 previous = query.replace(
-    "CASE WHEN content_type IN ('plain_text', 'rich_text') "
+    "CASE WHEN content_type IN ('plain_text', 'rich_text', 'file') "
     "THEN substr(plain_text, 1, 1024) ELSE plain_text END AS plain_text", "plain_text"
 )
+assert previous != query
 with sqlite3.connect(":memory:") as connection:
     for migration in sorted((root / "src-tauri/migrations").glob("*.sql")):
         connection.executescript(migration.read_text())
