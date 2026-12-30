@@ -189,10 +189,10 @@ pub async fn paste_clipboard_item(
         _ => write_own(tauri_plugin_clipboard_x::write_text(plain_text)).await?,
     }
 
-    if auto_paste.unwrap_or(true) {
-        paste_and_hide(&app);
-    }
     mark_used(&db, id);
+    if auto_paste.unwrap_or(true) {
+        paste_and_hide(&app)?;
+    }
     Ok(())
 }
 
@@ -208,9 +208,8 @@ pub async fn paste_thumbnail(
         .map_err(|e| e.to_string())?
         .ok_or("Thumbnail is unavailable")?;
     write_image(&app, bytes).await?;
-    paste_and_hide(&app);
     mark_used(&db, id);
-    Ok(())
+    paste_and_hide(&app)
 }
 
 /// Record the use in the background: a paste must not wait for a busy database.
@@ -223,13 +222,24 @@ fn mark_used(db: &DbPool, id: String) {
     });
 }
 
-/// Send the paste keystroke to the previous app and hide the panel.
-fn paste_and_hide(app: &AppHandle) {
+/// Error of a paste that got as far as the clipboard: the system does not let Recopy
+/// press Cmd+V.
+const PASTE_NOT_ALLOWED: &str = "paste_not_allowed";
+
+/// Send the paste keystroke to the previous app and hide the panel. Without permission
+/// for that the panel stays open, so it can say so.
+fn paste_and_hide(app: &AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    if !may_post_keystrokes() {
+        log::warn!("Accessibility permission is missing, cannot paste");
+        return Err(PASTE_NOT_ALLOWED.into());
+    }
     // Resign keyboard focus so the previous app receives the Cmd+V
     crate::platform::platform_resign_before_paste(app);
     simulate_paste();
     // Now hide the panel (via hide_main_window to emit recopy-hide event)
     crate::hide_main_window(app);
+    Ok(())
 }
 
 /// Paste as plain text only (strip rich formatting).
@@ -247,9 +257,8 @@ pub async fn paste_as_plain_text(
     let (_content_type, plain_text, _rich_content, _image_path, _file_path) = row;
 
     write_own(tauri_plugin_clipboard_x::write_text(plain_text)).await?;
-    paste_and_hide(&app);
     mark_used(&db, id);
-    Ok(())
+    paste_and_hide(&app)
 }
 
 /// Copy exact plain text without pasting or changing window focus.
@@ -387,11 +396,23 @@ fn simulate_paste() {
     }
 }
 
+/// Whether the Accessibility permission is granted. If not, asks for it, which also puts
+/// Recopy in the list in System Settings; the system shows its own prompt only once.
+#[cfg(target_os = "macos")]
+fn may_post_keystrokes() -> bool {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGPreflightPostEventAccess() -> bool;
+        fn CGRequestPostEventAccess() -> bool;
+    }
+    unsafe { CGPreflightPostEventAccess() || CGRequestPostEventAccess() }
+}
+
 /// Simulate Cmd+V using macOS CGEvent API (CoreGraphics).
 /// Uses CGEventSource(combinedSessionState) for reliable event delivery,
 /// adds left-Command flag (0x000008) for Emacs-style app compatibility,
 /// and suppresses local keyboard events during paste (matching Maccy/Clipy).
-/// Requires Accessibility permission — checks via CGPreflightPostEventAccess.
+/// Requires Accessibility permission, see `may_post_keystrokes`.
 #[cfg(target_os = "macos")]
 fn simulate_paste_cgevent() {
     use std::ffi::c_void;
@@ -411,8 +432,6 @@ fn simulate_paste_cgevent() {
         ) -> *mut c_void;
         fn CGEventPost(tap: u32, event: *const c_void);
         fn CGEventSetFlags(event: *mut c_void, flags: u64);
-        fn CGPreflightPostEventAccess() -> bool;
-        fn CGRequestPostEventAccess() -> bool;
     }
 
     unsafe extern "C" {
@@ -435,17 +454,6 @@ fn simulate_paste_cgevent() {
     const SUPPRESSION_INTERVAL: u32 = 1;
 
     unsafe {
-        // Pre-check PostEvent permission (macOS 10.15+)
-        if !CGPreflightPostEventAccess() {
-            log::warn!("CGEvent: PostEvent access not granted — requesting permission");
-            if !CGRequestPostEventAccess() {
-                log::error!(
-                    "CGEvent: PostEvent access denied — user must enable Accessibility in System Settings"
-                );
-                return;
-            }
-        }
-
         // Create event source with combined session state for reliable delivery
         let source = CGEventSourceCreate(COMBINED_SESSION_STATE);
         if source.is_null() {

@@ -5,12 +5,28 @@ import { useSettingsStore } from "../stores/settings-store";
 import { useSearchHistoryStore } from "../stores/search-history-store";
 import { useToastStore } from "../stores/toast-store";
 import i18n from "../i18n";
+import { openAccessibilitySettings } from "./accessibility";
 
 /** Error of every command that needs a file which no longer exists. */
 const SOURCE_MISSING = "source_missing";
 
+/** Error of a paste that reached the clipboard but may not press Cmd+V (macOS). */
+const PASTE_NOT_ALLOWED = "paste_not_allowed";
+
 /** The panel stays open when an action fails, so it can say why. */
 export function reportFailure(error: unknown, fallbackKey = "toast.pasteFailed") {
+  if (error === PASTE_NOT_ALLOWED) {
+    useToastStore.getState().show(i18n.t("toast.pasteNotAllowed"), {
+      label: i18n.t("toast.openSettings"),
+      run: () => {
+        openAccessibilitySettings().catch((e) => {
+          console.error("Failed to open Accessibility settings:", e);
+          useToastStore.getState().show(i18n.t("toast.settingsFailed"));
+        });
+      },
+    });
+    return;
+  }
   const key = error === SOURCE_MISSING ? "toast.sourceMissing" : fallbackKey;
   useToastStore.getState().show(i18n.t(key));
 }

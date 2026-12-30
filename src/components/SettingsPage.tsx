@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { platform } from "@tauri-apps/plugin-os";
 import { useSettingsStore, type Settings as AppSettings } from "../stores/settings-store";
 import { useUpdateStore } from "../stores/update-store";
+import { openAccessibilitySettings } from "../lib/accessibility";
 import {
   Settings,
   Clock,
@@ -542,11 +543,7 @@ function PrivacySettings() {
               {t("settings.privacy.accessibilityDesc")}
             </p>
             <button
-              onClick={() =>
-                invoke("open_url", {
-                  url: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
-                })
-              }
+              onClick={() => openAccessibilitySettings()}
               className="flex items-center gap-1.5 text-xs text-primary hover:text-primary/80 transition-colors"
             >
               <ChevronRight size={12} />

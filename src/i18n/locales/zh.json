@@ -243,7 +243,10 @@
     "sourceMissing": "源文件已丢失，无法使用",
     "pasteFailed": "粘贴失败",
     "copyFailed": "复制失败",
-    "openFailed": "无法打开"
+    "openFailed": "无法打开",
+    "pasteNotAllowed": "已复制，但缺少辅助功能权限，无法自动粘贴",
+    "openSettings": "打开设置",
+    "settingsFailed": "无法打开系统设置"
   },
   "preview": {
     "loading": "加载中...",
