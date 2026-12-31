@@ -152,7 +152,7 @@
       "keepDays": "Keep for N days",
       "keepCount": "Keep N items",
       "retentionDays": "Retention Days",
-      "retentionDaysDesc": "Days to keep history",
+      "retentionDaysDesc": "Items not used for this many days are removed",
       "maxItems": "Max Items",
       "maxItemsDesc": "Maximum number of items to keep",
       "maxSize": "Max Item Size",
@@ -243,7 +243,10 @@
     "sourceMissing": "The source file is gone",
     "pasteFailed": "Paste failed",
     "copyFailed": "Copy failed",
-    "openFailed": "Could not open the file"
+    "openFailed": "Could not open the file",
+    "pasteNotAllowed": "Copied, but pasting needs the Accessibility permission",
+    "openSettings": "Open Settings",
+    "settingsFailed": "Could not open System Settings"
   },
   "preview": {
     "loading": "Loading...",

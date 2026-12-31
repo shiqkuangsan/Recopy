@@ -208,6 +208,46 @@ describe("useKeyboardNav", () => {
     });
   });
 
+  describe("notice with a button", () => {
+    let button: HTMLButtonElement;
+
+    beforeEach(() => {
+      button = document.createElement("button");
+      button.dataset.toastAction = "";
+      document.body.append(button);
+      setupItems([mockItem()]);
+      hookResult.rerender();
+    });
+
+    afterEach(() => button.remove());
+
+    it("should move focus to the button on Tab, then leave Enter and Space to it", () => {
+      fireKey("Tab");
+      expect(document.activeElement).toBe(button);
+      expect(useClipboardStore.getState().viewMode).toBe("history");
+
+      for (const key of ["Enter", " "]) {
+        const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+        button.dispatchEvent(event);
+        expect(event.defaultPrevented).toBe(false);
+      }
+      expect(pasteItem).not.toHaveBeenCalled();
+      expect(mockedInvoke).not.toHaveBeenCalled();
+    });
+
+    it.each(["Tab", "ArrowRight"])("should give Enter back to the panel after %s", (key) => {
+      mockedInvoke.mockResolvedValue([]);
+      fireKey("Tab");
+      fireKey(key, {}, button);
+      expect(document.activeElement).not.toBe(button);
+    });
+
+    it("should still paste on Enter while the button is not focused", () => {
+      fireKey("Enter");
+      expect(pasteItem).toHaveBeenCalledTimes(1);
+    });
+  });
+
   describe("Cmd/Ctrl+Bracket — cycle type filter", () => {
     it("should cycle to the next type filter on Cmd+]", () => {
       mockedInvoke.mockResolvedValueOnce([]);
@@ -1075,7 +1115,7 @@ describe("useKeyboardNav", () => {
       fireKey("c", { metaKey: true });
 
       await vi.waitFor(() => {
-        expect(mockedCopyTextToClipboard).toHaveBeenCalledWith("new selection");
+        expect(mockedCopyTextToClipboard).toHaveBeenCalledWith("test-id-1", "new selection");
       });
     });
 
@@ -1112,7 +1152,7 @@ describe("useKeyboardNav", () => {
       fireKey("c", { metaKey: true });
 
       await vi.waitFor(() => {
-        expect(mockedCopyTextToClipboard).toHaveBeenCalledWith("  selected\ntext  ");
+        expect(mockedCopyTextToClipboard).toHaveBeenCalledWith("test-id-1", "  selected\ntext  ");
         expect(mockedCopyToClipboard).not.toHaveBeenCalled();
         expect(showSpy).toHaveBeenCalled();
       });
@@ -1134,7 +1174,7 @@ describe("useKeyboardNav", () => {
       fireKey("c", { ctrlKey: true });
 
       await vi.waitFor(() => {
-        expect(mockedCopyTextToClipboard).toHaveBeenCalledWith("selected");
+        expect(mockedCopyTextToClipboard).toHaveBeenCalledWith("test-id-1", "selected");
         expect(mockedCopyToClipboard).not.toHaveBeenCalled();
       });
     });
@@ -1159,7 +1199,7 @@ describe("useKeyboardNav", () => {
       fireKey("c", { metaKey: true });
 
       await vi.waitFor(() => {
-        expect(mockedCopyTextToClipboard).toHaveBeenCalledWith("selected");
+        expect(mockedCopyTextToClipboard).toHaveBeenCalledWith("test-id-1", "selected");
         expect(consoleSpy).toHaveBeenCalledWith(
           "Failed to copy preview selection:",
           expect.any(Error),

@@ -5,12 +5,28 @@ import { useSettingsStore } from "../stores/settings-store";
 import { useSearchHistoryStore } from "../stores/search-history-store";
 import { useToastStore } from "../stores/toast-store";
 import i18n from "../i18n";
+import { openAccessibilitySettings } from "./accessibility";
 
 /** Error of every command that needs a file which no longer exists. */
 const SOURCE_MISSING = "source_missing";
 
+/** Error of a paste that reached the clipboard but may not press Cmd+V (macOS). */
+const PASTE_NOT_ALLOWED = "paste_not_allowed";
+
 /** The panel stays open when an action fails, so it can say why. */
 export function reportFailure(error: unknown, fallbackKey = "toast.pasteFailed") {
+  if (error === PASTE_NOT_ALLOWED) {
+    useToastStore.getState().show(i18n.t("toast.pasteNotAllowed"), {
+      label: i18n.t("toast.openSettings"),
+      run: () => {
+        openAccessibilitySettings().catch((e) => {
+          console.error("Failed to open Accessibility settings:", e);
+          useToastStore.getState().show(i18n.t("toast.settingsFailed"));
+        });
+      },
+    });
+    return;
+  }
   const key = error === SOURCE_MISSING ? "toast.sourceMissing" : fallbackKey;
   useToastStore.getState().show(i18n.t(key));
 }
@@ -67,11 +83,11 @@ export async function copyToClipboard(item: ClipboardItem): Promise<boolean> {
 }
 
 /**
- * Copy exact plain text without pasting or changing window focus.
+ * Copy exact plain text taken from an item without pasting or changing window focus.
  */
-export async function copyTextToClipboard(text: string): Promise<void> {
+export async function copyTextToClipboard(id: string, text: string): Promise<void> {
   const snapshot = searchSnapshot();
-  await invoke("copy_text_to_clipboard", { text });
+  await invoke("copy_text_to_clipboard", { id, text });
   await completeSearchUse(snapshot, false);
 }
 
@@ -107,7 +123,7 @@ export async function pasteThumbnail(item: ClipboardItem): Promise<void> {
 export async function copyFilePath(item: ClipboardItem): Promise<boolean> {
   try {
     const detail = await invoke<ItemDetail>("get_item_detail", { id: item.id });
-    await copyTextToClipboard(detail.plain_text);
+    await copyTextToClipboard(item.id, detail.plain_text);
     return true;
   } catch (e) {
     console.error("Failed to copy path:", e);

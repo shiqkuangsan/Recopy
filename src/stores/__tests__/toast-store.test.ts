@@ -77,6 +77,19 @@ describe("useToastStore", () => {
       expect(useToastStore.getState().visible).toBe(true);
     });
 
+    it("should keep a message with an action long enough to use it", () => {
+      const action = { label: "Fix", run: vi.fn() };
+      useToastStore.getState().show("Broken", action);
+      expect(useToastStore.getState().action).toBe(action);
+      vi.advanceTimersByTime(9999);
+      expect(useToastStore.getState().visible).toBe(true);
+      vi.advanceTimersByTime(1);
+      expect(useToastStore.getState().visible).toBe(false);
+
+      useToastStore.getState().show("Plain");
+      expect(useToastStore.getState().action).toBeUndefined();
+    });
+
     it("should handle empty string message", () => {
       useToastStore.getState().show("");
 

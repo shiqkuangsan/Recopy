@@ -116,6 +116,18 @@ export function useKeyboardNav() {
       const target = e.target as HTMLElement;
       const isInInput = target.tagName === "INPUT";
 
+      // A notice with a button: Tab goes to the button, which then owns Enter and Space.
+      // Any other key goes back to the panel.
+      const noticeAction = document.querySelector<HTMLElement>("[data-toast-action]");
+      if (noticeAction && target === noticeAction) {
+        if (e.key === "Enter" || e.key === " ") return;
+        noticeAction.blur();
+      } else if (noticeAction && e.key === "Tab") {
+        e.preventDefault();
+        noticeAction.focus();
+        return;
+      }
+
       // Prevent Tab from cycling focus between UI elements
       if (e.key === "Tab") {
         e.preventDefault();
@@ -346,12 +358,11 @@ export function useKeyboardNav() {
               selectedItem?.id,
               previewSelectionRef.current,
             );
-            const copyOperation =
-              selectedText !== null
-                ? copyTextToClipboard(selectedText).then(() => true)
-                : selectedItem
-                  ? copyToClipboard(selectedItem)
-                  : null;
+            const copyOperation = !selectedItem
+              ? null
+              : selectedText !== null
+                ? copyTextToClipboard(selectedItem.id, selectedText).then(() => true)
+                : copyToClipboard(selectedItem);
             if (copyOperation) {
               copyOperation
                 .then((copied) => {

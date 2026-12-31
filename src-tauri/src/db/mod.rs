@@ -216,7 +216,7 @@ mod tests {
             insert_inline_thumbnail(&pool, "b", 5).await;
             queries::move_inline_thumbnails(&pool).await.unwrap();
             assert_eq!(count(&pool, rows).await, 2);
-            sqlx::query("UPDATE clipboard_items SET created_at = '2000-01-01'")
+            sqlx::query("UPDATE clipboard_items SET updated_at = '2000-01-01'")
                 .execute(&pool)
                 .await
                 .unwrap();
@@ -488,22 +488,20 @@ mod tests {
     // The planner has no sqlite_stat1 on user databases, so these guard the
     // stats-free plan that real installs get.
     #[tokio::test]
-    async fn retention_image_path_lookup_uses_covering_index() {
+    async fn retention_image_path_lookup_searches_expired_rows_only() {
         let pool = test_pool().await;
 
         let plan = query_plan(
             &pool,
-            sqlx::query_as(
-                "EXPLAIN QUERY PLAN SELECT image_path FROM clipboard_items
-                 WHERE is_favorited = 0
-                   AND created_at < datetime('now', ? || ' days')
-                   AND image_path IS NOT NULL",
-            )
+            sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "EXPLAIN QUERY PLAN {}",
+                queries::RETENTION_DAYS_IMAGE_PATHS_SQL
+            )))
             .bind("-60"),
         )
         .await;
 
-        let index = "COVERING INDEX idx_clipboard_items_favorited_created_at (is_favorited=? AND created_at<?)";
+        let index = "idx_clipboard_items_favorited_updated_at_id (is_favorited=? AND updated_at<?)";
         assert!(
             plan.iter().any(|detail| detail.contains(index)),
             "unexpected plan: {plan:?}"
@@ -516,15 +514,15 @@ mod tests {
 
         let plan = query_plan(
             &pool,
-            sqlx::query_as(
-                "EXPLAIN QUERY PLAN DELETE FROM clipboard_items
-                 WHERE is_favorited = 0 AND created_at < datetime('now', ? || ' days')",
-            )
+            sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "EXPLAIN QUERY PLAN {}",
+                queries::RETENTION_DAYS_DELETE_SQL
+            )))
             .bind("-60"),
         )
         .await;
 
-        let index = "idx_clipboard_items_favorited_created_at (is_favorited=? AND created_at<?)";
+        let index = "idx_clipboard_items_favorited_updated_at_id (is_favorited=? AND updated_at<?)";
         assert!(
             plan.iter().any(|detail| detail.contains(index)),
             "unexpected plan: {plan:?}"

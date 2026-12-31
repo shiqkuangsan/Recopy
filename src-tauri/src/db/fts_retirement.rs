@@ -49,8 +49,14 @@ async fn snapshot(pool: &SqlitePool) -> BTreeMap<String, Vec<Vec<String>>> {
             .fetch_all(pool)
             .await
             .unwrap();
-        // Columns the legacy schema did not have yet (migration 010) are not compared.
-        let added = ["file_kind", "file_paths", "snapshot_dir", "pixel_hash"];
+        // Columns the legacy schema did not have yet (migrations 010, 011) are not compared.
+        let added = [
+            "file_kind",
+            "file_paths",
+            "snapshot_dir",
+            "pixel_hash",
+            "last_used_at",
+        ];
         let names: Vec<String> = columns
             .iter()
             .map(|r| r.get("name"))

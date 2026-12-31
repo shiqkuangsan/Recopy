@@ -152,7 +152,7 @@
       "keepDays": "保留 N 天",
       "keepCount": "保留 N 条",
       "retentionDays": "保留天数",
-      "retentionDaysDesc": "历史保留的天数",
+      "retentionDaysDesc": "超过这个天数没用过的内容会被清理",
       "maxItems": "最大条数",
       "maxItemsDesc": "最多保留的条目数量",
       "maxSize": "单条大小上限",
@@ -243,7 +243,10 @@
     "sourceMissing": "源文件已丢失，无法使用",
     "pasteFailed": "粘贴失败",
     "copyFailed": "复制失败",
-    "openFailed": "无法打开"
+    "openFailed": "无法打开",
+    "pasteNotAllowed": "已复制，但缺少辅助功能权限，无法自动粘贴",
+    "openSettings": "打开设置",
+    "settingsFailed": "无法打开系统设置"
   },
   "preview": {
     "loading": "加载中...",
