@@ -35,7 +35,8 @@ export const useUpdateStore = create<UpdateState>((set, get) => ({
     set({ status: "checking" });
     try {
       const { check } = await import("@tauri-apps/plugin-updater");
-      const update = await check({ timeout: 5000 });
+      // Per source, tried in turn. The first one (Gitee) often needs 4-6 s to answer.
+      const update = await check({ timeout: 15_000 });
       if (update) {
         // Close previous handle to avoid Tauri backend Resource leak
         get()._updateRef?.close();
