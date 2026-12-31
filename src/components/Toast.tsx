@@ -18,11 +18,12 @@ export function Toast() {
           {action && (
             <button
               type="button"
+              data-toast-action
               onClick={() => {
                 hide();
                 action.run();
               }}
-              className="pointer-events-auto shrink-0 cursor-pointer font-medium text-primary transition-opacity hover:opacity-80"
+              className="pointer-events-auto shrink-0 cursor-pointer rounded-sm font-medium text-primary outline-none transition-opacity hover:opacity-80 focus-visible:ring-2 focus-visible:ring-ring"
             >
               {action.label}
             </button>

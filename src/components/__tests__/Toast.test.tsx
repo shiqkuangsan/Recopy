@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { Toast } from "../Toast";
 import { pasteAsPlainText, pasteItem, pasteThumbnail } from "../../lib/paste";
 import { useClipboardStore } from "../../stores/clipboard-store";
+import { useSettingsStore } from "../../stores/settings-store";
 import { useToastStore } from "../../stores/toast-store";
 import type { ClipboardItem } from "../../lib/types";
 
@@ -20,6 +21,9 @@ describe("Toast", () => {
   it.each([pasteItem, pasteAsPlainText, pasteThumbnail])(
     "explains a missing permission and opens the settings for it",
     async (paste) => {
+      useSettingsStore.setState((state) => ({
+        settings: { ...state.settings, clear_search_after_use: "true" },
+      }));
       useClipboardStore.setState({ searchQuery: "order" });
       render(<Toast />);
       mockedInvoke.mockRejectedValueOnce("paste_not_allowed");

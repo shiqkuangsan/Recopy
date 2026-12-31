@@ -224,6 +224,7 @@ fn mark_used(db: &DbPool, id: String) {
 
 /// Error of a paste that got as far as the clipboard: the system does not let Recopy
 /// press Cmd+V.
+#[cfg(target_os = "macos")]
 const PASTE_NOT_ALLOWED: &str = "paste_not_allowed";
 
 /// Send the paste keystroke to the previous app and hide the panel. Without permission

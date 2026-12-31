@@ -208,6 +208,39 @@ describe("useKeyboardNav", () => {
     });
   });
 
+  describe("notice with a button", () => {
+    let button: HTMLButtonElement;
+
+    beforeEach(() => {
+      button = document.createElement("button");
+      button.dataset.toastAction = "";
+      document.body.append(button);
+      setupItems([mockItem()]);
+      hookResult.rerender();
+    });
+
+    afterEach(() => button.remove());
+
+    it("should move focus to the button on Tab, then leave Enter and Space to it", () => {
+      fireKey("Tab");
+      expect(document.activeElement).toBe(button);
+      expect(useClipboardStore.getState().viewMode).toBe("history");
+
+      for (const key of ["Enter", " "]) {
+        const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+        button.dispatchEvent(event);
+        expect(event.defaultPrevented).toBe(false);
+      }
+      expect(pasteItem).not.toHaveBeenCalled();
+      expect(mockedInvoke).not.toHaveBeenCalled();
+    });
+
+    it("should still paste on Enter while the button is not focused", () => {
+      fireKey("Enter");
+      expect(pasteItem).toHaveBeenCalledTimes(1);
+    });
+  });
+
   describe("Cmd/Ctrl+Bracket — cycle type filter", () => {
     it("should cycle to the next type filter on Cmd+]", () => {
       mockedInvoke.mockResolvedValueOnce([]);
