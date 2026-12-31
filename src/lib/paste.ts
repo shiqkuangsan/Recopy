@@ -83,11 +83,11 @@ export async function copyToClipboard(item: ClipboardItem): Promise<boolean> {
 }
 
 /**
- * Copy exact plain text without pasting or changing window focus.
+ * Copy exact plain text taken from an item without pasting or changing window focus.
  */
-export async function copyTextToClipboard(text: string): Promise<void> {
+export async function copyTextToClipboard(id: string, text: string): Promise<void> {
   const snapshot = searchSnapshot();
-  await invoke("copy_text_to_clipboard", { text });
+  await invoke("copy_text_to_clipboard", { id, text });
   await completeSearchUse(snapshot, false);
 }
 
@@ -123,7 +123,7 @@ export async function pasteThumbnail(item: ClipboardItem): Promise<void> {
 export async function copyFilePath(item: ClipboardItem): Promise<boolean> {
   try {
     const detail = await invoke<ItemDetail>("get_item_detail", { id: item.id });
-    await copyTextToClipboard(detail.plain_text);
+    await copyTextToClipboard(item.id, detail.plain_text);
     return true;
   } catch (e) {
     console.error("Failed to copy path:", e);

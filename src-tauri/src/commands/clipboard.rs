@@ -262,14 +262,20 @@ pub async fn paste_as_plain_text(
     paste_and_hide(&app)
 }
 
-/// Copy exact plain text without pasting or changing window focus.
+/// Copy exact plain text taken from an item without pasting or changing window focus.
 #[tauri::command]
-pub async fn copy_text_to_clipboard(text: String) -> Result<(), String> {
+pub async fn copy_text_to_clipboard(
+    db: State<'_, DbPool>,
+    id: String,
+    text: String,
+) -> Result<(), String> {
     if text.is_empty() {
         return Err("Cannot copy empty text".to_string());
     }
 
-    write_own(tauri_plugin_clipboard_x::write_text(text)).await
+    write_own(tauri_plugin_clipboard_x::write_text(text)).await?;
+    mark_used(&db, id);
+    Ok(())
 }
 
 fn normalize_note_title(title: &str) -> Result<String, String> {

@@ -386,6 +386,7 @@ describe("PreviewPage text selection", () => {
     await waitFor(() => {
       expect(copyEvent.defaultPrevented).toBe(true);
       expect(mockedInvoke).toHaveBeenCalledWith("copy_text_to_clipboard", {
+        id: "item-1",
         text: "  selected\ntext  ",
       });
       expect(mockedInvoke).toHaveBeenCalledWith("show_copy_hud");

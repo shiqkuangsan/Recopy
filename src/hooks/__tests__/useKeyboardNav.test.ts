@@ -1108,7 +1108,7 @@ describe("useKeyboardNav", () => {
       fireKey("c", { metaKey: true });
 
       await vi.waitFor(() => {
-        expect(mockedCopyTextToClipboard).toHaveBeenCalledWith("new selection");
+        expect(mockedCopyTextToClipboard).toHaveBeenCalledWith("test-id-1", "new selection");
       });
     });
 
@@ -1145,7 +1145,7 @@ describe("useKeyboardNav", () => {
       fireKey("c", { metaKey: true });
 
       await vi.waitFor(() => {
-        expect(mockedCopyTextToClipboard).toHaveBeenCalledWith("  selected\ntext  ");
+        expect(mockedCopyTextToClipboard).toHaveBeenCalledWith("test-id-1", "  selected\ntext  ");
         expect(mockedCopyToClipboard).not.toHaveBeenCalled();
         expect(showSpy).toHaveBeenCalled();
       });
@@ -1167,7 +1167,7 @@ describe("useKeyboardNav", () => {
       fireKey("c", { ctrlKey: true });
 
       await vi.waitFor(() => {
-        expect(mockedCopyTextToClipboard).toHaveBeenCalledWith("selected");
+        expect(mockedCopyTextToClipboard).toHaveBeenCalledWith("test-id-1", "selected");
         expect(mockedCopyToClipboard).not.toHaveBeenCalled();
       });
     });
@@ -1192,7 +1192,7 @@ describe("useKeyboardNav", () => {
       fireKey("c", { metaKey: true });
 
       await vi.waitFor(() => {
-        expect(mockedCopyTextToClipboard).toHaveBeenCalledWith("selected");
+        expect(mockedCopyTextToClipboard).toHaveBeenCalledWith("test-id-1", "selected");
         expect(consoleSpy).toHaveBeenCalledWith(
           "Failed to copy preview selection:",
           expect.any(Error),

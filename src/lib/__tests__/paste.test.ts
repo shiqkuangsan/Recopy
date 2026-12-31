@@ -265,16 +265,16 @@ describe("copyTextToClipboard", () => {
   it("should invoke copy_text_to_clipboard with the exact text", async () => {
     const text = "  first line\nsecond line  ";
 
-    await copyTextToClipboard(text);
+    await copyTextToClipboard("item-1", text);
 
-    expect(mockedInvoke).toHaveBeenCalledWith("copy_text_to_clipboard", { text });
+    expect(mockedInvoke).toHaveBeenCalledWith("copy_text_to_clipboard", { id: "item-1", text });
   });
 
   it("should reject when the exact-text clipboard write fails", async () => {
     const error = new Error("copy failed");
     mockedInvoke.mockRejectedValueOnce(error);
 
-    await expect(copyTextToClipboard("selected")).rejects.toBe(error);
+    await expect(copyTextToClipboard("item-1", "selected")).rejects.toBe(error);
   });
 });
 
@@ -355,6 +355,7 @@ describe("file actions", () => {
     );
     await expect(copyFilePath(mockItem({ plain_text: "/a.t" }))).resolves.toBe(true);
     expect(mockedInvoke).toHaveBeenCalledWith("copy_text_to_clipboard", {
+      id: "test-id-1",
       text: "/a.txt\n/b.txt",
     });
   });

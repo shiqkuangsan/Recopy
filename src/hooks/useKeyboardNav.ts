@@ -356,12 +356,11 @@ export function useKeyboardNav() {
               selectedItem?.id,
               previewSelectionRef.current,
             );
-            const copyOperation =
-              selectedText !== null
-                ? copyTextToClipboard(selectedText).then(() => true)
-                : selectedItem
-                  ? copyToClipboard(selectedItem)
-                  : null;
+            const copyOperation = !selectedItem
+              ? null
+              : selectedText !== null
+                ? copyTextToClipboard(selectedItem.id, selectedText).then(() => true)
+                : copyToClipboard(selectedItem);
             if (copyOperation) {
               copyOperation
                 .then((copied) => {

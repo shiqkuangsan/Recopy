@@ -48,7 +48,7 @@ export function ReadableCard({ itemId, children }: { itemId: string; children: R
       event.preventDefault();
       const selectedText = getContainedSelectionText();
       const copyOperation =
-        selectedText.length > 0 ? copyTextToClipboard(selectedText) : copyWholeItem();
+        selectedText.length > 0 ? copyTextToClipboard(itemId, selectedText) : copyWholeItem();
       void copyOperation
         .then(() => useCopyHud.getState().show())
         .catch((error) => console.error("Failed to copy preview content:", error));
