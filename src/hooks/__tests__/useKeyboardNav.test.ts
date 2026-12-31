@@ -235,6 +235,13 @@ describe("useKeyboardNav", () => {
       expect(mockedInvoke).not.toHaveBeenCalled();
     });
 
+    it.each(["Tab", "ArrowRight"])("should give Enter back to the panel after %s", (key) => {
+      mockedInvoke.mockResolvedValue([]);
+      fireKey("Tab");
+      fireKey(key, {}, button);
+      expect(document.activeElement).not.toBe(button);
+    });
+
     it("should still paste on Enter while the button is not focused", () => {
       fireKey("Enter");
       expect(pasteItem).toHaveBeenCalledTimes(1);

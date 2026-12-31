@@ -117,9 +117,11 @@ export function useKeyboardNav() {
       const isInInput = target.tagName === "INPUT";
 
       // A notice with a button: Tab goes to the button, which then owns Enter and Space.
+      // Any other key goes back to the panel.
       const noticeAction = document.querySelector<HTMLElement>("[data-toast-action]");
       if (noticeAction && target === noticeAction) {
         if (e.key === "Enter" || e.key === " ") return;
+        noticeAction.blur();
       } else if (noticeAction && e.key === "Tab") {
         e.preventDefault();
         noticeAction.focus();
